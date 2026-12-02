@@ -1,0 +1,242 @@
+#!/usr/bin/env python3
+"""pdf-toolkit: a small offline CLI to merge, split, and extract text from PDFs.
+
+Usage:
+    pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
+    pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
+    pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
+
+Requires Python 3.10+ and pypdf (see requirements.txt).
+No network access, no credentials, no telemetry.
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import re
+import sys
+from pathlib import Path
+
+# Keep stderr clean: pypdf logs noisy warnings (e.g. "invalid pdf header")
+# for files we already report with a single clean error line.
+logging.getLogger("pypdf").setLevel(logging.ERROR)
+
+try:
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.errors import PdfReadError
+except ImportError:  # pragma: no cover
+    sys.stderr.write(
+        "error: pypdf is not installed. Install it with:\n"
+        "    pip install -r requirements.txt\n"
+    )
+    raise SystemExit(2)
+
+__version__ = "1.0.0"
+
+
+class ToolkitError(Exception):
+    """A user-facing error: print cleanly, exit non-zero, no traceback."""
+
+
+def parse_page_spec(spec: str, page_count: int) -> list[int]:
+    """Parse a 1-based page spec like "3", "2-4", or "1,3-5" into 0-based indices.
+
+    Raises ToolkitError on bad syntax or out-of-range pages.
+    """
+    if not spec or not spec.strip():
+        raise ToolkitError("empty --pages value")
+    pages: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            raise ToolkitError(f"invalid page spec {spec!r}: empty element")
+        m = re.fullmatch(r"(\d+)-(\d+)", part)
+        if m:
+            start, end = int(m.group(1)), int(m.group(2))
+            if start < 1 or end < 1:
+                raise ToolkitError(
+                    f"invalid page range {part!r}: page numbers start at 1"
+                )
+            if start > end:
+                raise ToolkitError(
+                    f"invalid page range {part!r}: start ({start}) > end ({end})"
+                )
+            pages.extend(range(start - 1, end))
+        elif re.fullmatch(r"\d+", part):
+            num = int(part)
+            if num < 1:
+                raise ToolkitError(
+                    f"invalid page spec {spec!r}: page numbers start at 1"
+                )
+            pages.append(num - 1)
+        else:
+            raise ToolkitError(
+                f"invalid page spec {spec!r}: expected e.g. '3', '2-4', or '1,3-5'"
+            )
+    for idx in pages:
+        if idx < 0 or idx >= page_count:
+            raise ToolkitError(
+                f"page {idx + 1} out of range: document has {page_count} page(s)"
+            )
+    # Preserve order, drop duplicates (e.g. "1,1-2").
+    return list(dict.fromkeys(pages))
+
+
+def load_reader(path: Path) -> PdfReader:
+    """Open a PDF, raising clean ToolkitErrors for common problems."""
+    if not path.exists():
+        raise ToolkitError(f"file not found: {path}")
+    if not path.is_file():
+        raise ToolkitError(f"not a file: {path}")
+    try:
+        reader = PdfReader(str(path))
+    except PdfReadError as exc:
+        raise ToolkitError(f"cannot read {path}: not a valid PDF ({exc})") from exc
+    except OSError as exc:
+        raise ToolkitError(f"cannot read {path}: {exc}") from exc
+    if reader.is_encrypted:
+        raise ToolkitError(
+            f"{path} is encrypted: pdf-toolkit does not support encrypted PDFs"
+        )
+    return reader
+
+
+def check_output(path: Path, force: bool, inputs: list[Path] | None = None) -> None:
+    # Identity first: overwriting an input is refused even with --force,
+    # and it is the more informative error when the file also exists.
+    for src in inputs or []:
+        try:
+            same = path.resolve() == src.resolve()
+        except OSError:
+            same = path.absolute() == src.absolute()
+        if same:
+            raise ToolkitError(
+                f"output {path} is the same file as input {src}: "
+                "refusing to overwrite an input file"
+            )
+    if path.exists() and not force:
+        raise ToolkitError(
+            f"output already exists: {path} (use --force to overwrite)"
+        )
+    if path.parent != Path("") and not path.parent.exists():
+        raise ToolkitError(f"output directory does not exist: {path.parent}")
+
+
+def write_pdf(writer: PdfWriter, output: Path) -> None:
+    try:
+        with output.open("wb") as fh:
+            writer.write(fh)
+    except OSError as exc:
+        raise ToolkitError(f"cannot write {output}: {exc}") from exc
+
+
+def cmd_merge(args: argparse.Namespace) -> int:
+    check_output(args.output, args.force, args.inputs)
+    writer = PdfWriter()
+    readers: list[PdfReader] = []  # keep alive: pages read lazily from them
+    total = 0
+    for input_path in args.inputs:
+        reader = load_reader(input_path)
+        readers.append(reader)
+        for page in reader.pages:
+            writer.add_page(page)
+        total += len(reader.pages)
+        print(f"added {len(reader.pages)} page(s) from {input_path}")
+    if total == 0:
+        raise ToolkitError("nothing to merge: all inputs are empty PDFs")
+    write_pdf(writer, args.output)
+    print(f"merged {len(args.inputs)} file(s), {total} page(s) -> {args.output}")
+    return 0
+
+
+def cmd_split(args: argparse.Namespace) -> int:
+    check_output(args.output, args.force, [args.input])
+    reader = load_reader(args.input)
+    indices = parse_page_spec(args.pages, len(reader.pages))
+    writer = PdfWriter()
+    for idx in indices:
+        writer.add_page(reader.pages[idx])
+    write_pdf(writer, args.output)
+    print(
+        f"split {len(indices)} page(s) ({args.pages}) from {args.input} "
+        f"-> {args.output}"
+    )
+    return 0
+
+
+def cmd_extract_text(args: argparse.Namespace) -> int:
+    reader = load_reader(args.input)
+    if args.pages:
+        indices = parse_page_spec(args.pages, len(reader.pages))
+    else:
+        indices = list(range(len(reader.pages)))
+    chunks: list[str] = []
+    for idx in indices:
+        text = reader.pages[idx].extract_text() or ""
+        chunks.append(text)
+    # Join page texts with a blank line; keep a trailing newline when writing.
+    result = "\n\n".join(chunk.rstrip("\n") for chunk in chunks)
+    if args.out:
+        check_output(args.out, args.force, [args.input])
+        try:
+            args.out.write_text(result + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise ToolkitError(f"cannot write {args.out}: {exc}") from exc
+        print(f"extracted {len(indices)} page(s) -> {args.out}")
+    else:
+        sys.stdout.write(result + "\n")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pdf_toolkit",
+        description="Merge, split, and extract text from PDF files (offline).",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_merge = sub.add_parser("merge", help="merge multiple PDFs into one")
+    p_merge.add_argument("inputs", nargs="+", type=Path, help="input PDF files")
+    p_merge.add_argument("-o", "--output", required=True, type=Path,
+                         help="output PDF file")
+    p_merge.add_argument("--force", action="store_true",
+                         help="overwrite the output file if it exists")
+    p_merge.set_defaults(func=cmd_merge)
+
+    p_split = sub.add_parser("split", help="extract a page range into a new PDF")
+    p_split.add_argument("input", type=Path, help="input PDF file")
+    p_split.add_argument("--pages", required=True,
+                         help="page range, 1-based: e.g. '2-4', '3', or '1,3-5'")
+    p_split.add_argument("-o", "--output", required=True, type=Path,
+                         help="output PDF file")
+    p_split.add_argument("--force", action="store_true",
+                         help="overwrite the output file if it exists")
+    p_split.set_defaults(func=cmd_split)
+
+    p_text = sub.add_parser("extract-text", help="extract text from a PDF")
+    p_text.add_argument("input", type=Path, help="input PDF file")
+    p_text.add_argument("--pages",
+                        help="page range, 1-based: e.g. '2-4' (default: all pages)")
+    p_text.add_argument("--out", type=Path,
+                        help="write text to this file instead of stdout")
+    p_text.add_argument("--force", action="store_true",
+                        help="overwrite --out file if it exists")
+    p_text.set_defaults(func=cmd_extract_text)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except ToolkitError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
