@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""pdf-toolkit: a small offline CLI to merge, split, and extract text from PDFs.
+"""pdf-toolkit: a small offline CLI to merge, split, rotate, and extract text
+from PDFs.
 
 Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
     pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
+    pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
 
 Requires Python 3.10+ and pypdf (see requirements.txt).
@@ -32,7 +34,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 
 class ToolkitError(Exception):
@@ -61,6 +63,13 @@ def parse_page_spec(spec: str, page_count: int) -> list[int]:
             if start > end:
                 raise ToolkitError(
                     f"invalid page range {part!r}: start ({start}) > end ({end})"
+                )
+            # Bounds-check BEFORE materialising the range: a spec like
+            # "1-50000000" on a 2-page document used to allocate ~2 GB
+            # and take ~13 s before the out-of-range error fired.
+            if end > page_count:
+                raise ToolkitError(
+                    f"page {end} out of range: document has {page_count} page(s)"
                 )
             pages.extend(range(start - 1, end))
         elif re.fullmatch(r"\d+", part):
@@ -165,6 +174,27 @@ def cmd_split(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_rotate(args: argparse.Namespace) -> int:
+    check_output(args.output, args.force, [args.input])
+    reader = load_reader(args.input)
+    if args.pages:
+        indices = parse_page_spec(args.pages, len(reader.pages))
+    else:
+        indices = list(range(len(reader.pages)))
+    writer = PdfWriter()
+    rotate_set = set(indices)
+    for i, page in enumerate(reader.pages):
+        if i in rotate_set:
+            page.rotate(args.angle)  # clockwise, multiple of 90
+        writer.add_page(page)
+    write_pdf(writer, args.output)
+    print(
+        f"rotated {len(indices)} page(s) by {args.angle} degrees clockwise "
+        f"-> {args.output}"
+    )
+    return 0
+
+
 def cmd_extract_text(args: argparse.Namespace) -> int:
     reader = load_reader(args.input)
     if args.pages:
@@ -192,7 +222,7 @@ def cmd_extract_text(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, and extract text from PDF files (offline).",
+        description="Merge, split, rotate, and extract text from PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -214,6 +244,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_split.add_argument("--force", action="store_true",
                          help="overwrite the output file if it exists")
     p_split.set_defaults(func=cmd_split)
+
+    p_rotate = sub.add_parser("rotate", help="rotate pages of a PDF clockwise")
+    p_rotate.add_argument("input", type=Path, help="input PDF file")
+    p_rotate.add_argument("--angle", type=int, choices=[90, 180, 270], default=90,
+                          help="rotation in degrees clockwise (default: 90)")
+    p_rotate.add_argument("--pages",
+                          help="page range, 1-based: e.g. '2-4' (default: all pages)")
+    p_rotate.add_argument("-o", "--output", required=True, type=Path,
+                          help="output PDF file")
+    p_rotate.add_argument("--force", action="store_true",
+                          help="overwrite the output file if it exists")
+    p_rotate.set_defaults(func=cmd_rotate)
 
     p_text = sub.add_parser("extract-text", help="extract text from a PDF")
     p_text.add_argument("input", type=Path, help="input PDF file")

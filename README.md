@@ -1,7 +1,7 @@
 # pdf-toolkit
 
-A small offline command-line tool to merge PDFs, split out a page range, and
-extract text. One file, one dependency ([pypdf](https://pypdf.readthedocs.io/)).
+A small offline command-line tool to merge PDFs, split out a page range,
+rotate pages, and extract text. One file, one dependency ([pypdf](https://pypdf.readthedocs.io/)).
 
 ## Install
 
@@ -28,6 +28,12 @@ python pdf_toolkit.py split input.pdf --pages 1,3-5 -o selection.pdf
 
 # Extract text to stdout
 python pdf_toolkit.py extract-text input.pdf
+
+# Rotate all pages 90 degrees clockwise (default angle)
+python pdf_toolkit.py rotate input.pdf -o rotated.pdf
+
+# Rotate only pages 2-3 by 180 degrees
+python pdf_toolkit.py rotate input.pdf --angle 180 --pages 2-3 -o rotated.pdf
 
 # Extract text from pages 1-2 into a file
 python pdf_toolkit.py extract-text input.pdf --pages 1-2 --out text.txt
@@ -58,9 +64,9 @@ page ranges, extracted text content, and out-of-range error handling.
   spaces, and extraction will reflect that.
 - **No encrypted PDFs.** Password-protected files are rejected with a clean
   error; there is no password option.
-- **No editing.** It does not rotate, reorder (beyond a split selection),
+- **No editing beyond rotation.** It does not reorder (beyond a split selection),
   compress, redact, annotate, or fill forms. It does not preserve
-  interactive form fields, JavaScript, or attachments when merging/splitting
+  interactive form fields, JavaScript, or attachments when merging/splitting/rotating
   — page content is what survives.
 - **No page content changes.** Merge and split copy pages as-is; fonts and
   images are carried over, but the tool does not re-render anything.
