@@ -151,7 +151,108 @@ def main() -> int:
         print("PASS non-PDF input: single clean error line, no pypdf warnings")
         passed += 1
 
-    print(f"\n{passed}/10 tests passed")
+        # 11. rotate: all pages 90 degrees clockwise by default
+        rotated = d / "rotated.pdf"
+        run("rotate", str(b), "-o", str(rotated))
+        assert page_count(rotated) == 3
+        assert [PdfReader(str(rotated)).pages[i].rotation for i in range(3)] == [90, 90, 90]
+        assert "Beta page one" in page_text(rotated, 0)
+        print("PASS rotate (default 90): all 3 pages /Rotate 90, text preserved")
+        passed += 1
+
+        # 12. rotate: only page 2 by 180 degrees; other pages untouched
+        rotated2 = d / "rotated2.pdf"
+        run("rotate", str(b), "--angle", "180", "--pages", "2",
+            "-o", str(rotated2))
+        rots = [PdfReader(str(rotated2)).pages[i].rotation for i in range(3)]
+        assert rots == [0, 180, 0], f"rotations: {rots}"
+        print("PASS rotate --angle 180 --pages 2: only page 2 rotated")
+        passed += 1
+
+        # 13. rotate: angle not a multiple of 90 is rejected by the CLI
+        proc = run("rotate", str(b), "--angle", "45", "-o", str(d / "r45.pdf"),
+                   expect_fail=True)
+        assert "invalid choice" in proc.stderr, proc.stderr
+        assert not (d / "r45.pdf").exists()
+        print("PASS rotate --angle 45 rejected, no file written")
+        passed += 1
+
+        # 14. REGRESSION: absurd page range must fail fast, not eat RAM
+        # (was: "1-50000000" allocated ~2 GB and took ~13 s before erroring)
+        import time
+        t0 = time.monotonic()
+        proc = run("split", str(a), "--pages", "1-50000000",
+                   "-o", str(d / "huge.pdf"), expect_fail=True)
+        elapsed = time.monotonic() - t0
+        assert "out of range" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "huge.pdf").exists()
+        assert elapsed < 5, f"huge range took {elapsed:.1f}s (memory blowup?)"
+        print(f"PASS huge page range rejected in {elapsed:.2f}s, no file written")
+        passed += 1
+
+        # 15. comma-list page selection: split --pages 1,3 (non-contiguous)
+        sel = d / "sel.pdf"
+        run("split", str(merged), "--pages", "1,3", "-o", str(sel))
+        assert page_count(sel) == 2, f"comma-list split page count: {page_count(sel)}"
+        assert "Alpha page one" in page_text(sel, 0)
+        assert "Beta page one" in page_text(sel, 1)
+        print("PASS split --pages 1,3: non-contiguous selection, correct content")
+        passed += 1
+
+        # 16. comma-list page selection: rotate --pages 1,3 (mixed list+range form)
+        rotated3 = d / "rotated3.pdf"
+        run("rotate", str(b), "--angle", "90", "--pages", "1,3",
+            "-o", str(rotated3))
+        rots = [PdfReader(str(rotated3)).pages[i].rotation for i in range(3)]
+        assert rots == [90, 0, 90], f"rotations: {rots}"
+        print("PASS rotate --pages 1,3: only pages 1 and 3 rotated")
+        passed += 1
+
+        # 17. comma-list page selection: extract-text keeps the given order
+        proc = run("extract-text", str(b), "--pages", "3,1")
+        assert proc.stdout.index("Beta page three") < proc.stdout.index("Beta page one")
+        assert "Beta page two" not in proc.stdout
+        print("PASS extract-text --pages 3,1: pages in requested order, page 2 excluded")
+        passed += 1
+
+        # 18. reversed range is rejected cleanly
+        proc = run("split", str(a), "--pages", "3-1", "-o", str(d / "rev.pdf"),
+                   expect_fail=True)
+        assert "start (3) > end (1)" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "rev.pdf").exists()
+        print("PASS split --pages 3-1 rejected: clean error, no file written")
+        passed += 1
+
+        # 19. duplicates are dropped; a single out-of-range page is rejected
+        dup = d / "dup.pdf"
+        run("split", str(a), "--pages", "1,1-2", "-o", str(dup))
+        assert page_count(dup) == 2, f"dedup split page count: {page_count(dup)}"
+        proc = run("split", str(a), "--pages", "9", "-o", str(d / "oob.pdf"),
+                   expect_fail=True)
+        assert "out of range" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "oob.pdf").exists()
+        print("PASS split --pages 1,1-2 deduped to 2 pages; --pages 9 rejected")
+        passed += 1
+
+        # 20. REGRESSION: corrupt content stream must fail cleanly, no traceback
+        # (was: extract_text() raised ValueError straight out of main())
+        import re
+        bad_stream = d / "badstream.pdf"
+        raw = bytearray(b.read_bytes())
+        m = re.search(rb"stream\r?\n", bytes(raw))
+        assert m, "no content stream found in sample PDF"
+        raw[m.end():m.end() + 40] = b"\xff" * 40
+        bad_stream.write_bytes(bytes(raw))
+        proc = run("extract-text", str(bad_stream), expect_fail=True)
+        assert proc.stderr.strip().startswith("error: cannot extract text"), proc.stderr
+        assert "Traceback" not in proc.stderr, proc.stderr
+        print("PASS corrupt content stream: single clean error line, no traceback")
+        passed += 1
+
+    print(f"\n{passed}/20 tests passed")
     return 0
 
 

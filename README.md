@@ -32,12 +32,21 @@ python pdf_toolkit.py extract-text input.pdf
 # Rotate all pages 90 degrees clockwise (default angle)
 python pdf_toolkit.py rotate input.pdf -o rotated.pdf
 
-# Rotate only pages 2-3 by 180 degrees
-python pdf_toolkit.py rotate input.pdf --angle 180 --pages 2-3 -o rotated.pdf
+# Rotate only pages 1 and 3 by 180 degrees (comma list, same syntax)
+python pdf_toolkit.py rotate input.pdf --angle 180 --pages 1,3 -o rotated.pdf
+
+# Extract text from pages 1, 3-5 and 8, in that order
+python pdf_toolkit.py extract-text input.pdf --pages 1,3-5,8 --out text.txt
 
 # Extract text from pages 1-2 into a file
 python pdf_toolkit.py extract-text input.pdf --pages 1-2 --out text.txt
 ```
+
+`--pages` accepts a comma-separated list where each item is a single page
+(`3`) or an inclusive range (`2-4`), e.g. `1,3-5,8`. Pages are 1-based and
+kept in the order given; duplicates are dropped (`1,1-2` selects pages 1-2).
+A reversed range (`3-1`), page `0`, or a page beyond the document's page
+count is rejected with a clean error and no output file is written.
 
 By default the tool refuses to overwrite an existing output file; pass
 `--force` to overwrite.
@@ -54,7 +63,8 @@ python tests/test_pdf_toolkit.py
 
 The test script generates its own sample PDFs with reportlab (test-only
 dependency, not needed to run the tool) and checks merge page counts, split
-page ranges, extracted text content, and out-of-range error handling.
+page ranges, comma-list page selections (`1,3-5,8`), extracted text content,
+rotation, and out-of-range / corrupt-input error handling.
 
 ## Honest limits
 

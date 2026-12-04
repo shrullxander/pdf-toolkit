@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 
 class ToolkitError(Exception):
@@ -203,7 +203,16 @@ def cmd_extract_text(args: argparse.Namespace) -> int:
         indices = list(range(len(reader.pages)))
     chunks: list[str] = []
     for idx in indices:
-        text = reader.pages[idx].extract_text() or ""
+        try:
+            page = reader.pages[idx]
+            text = page.extract_text() or ""
+        except Exception as exc:
+            # A corrupt content stream can raise anything (e.g. ValueError
+            # from base64 decoding) — report it as one clean error line,
+            # never a traceback.
+            raise ToolkitError(
+                f"cannot extract text from page {idx + 1} of {args.input}: {exc}"
+            ) from exc
         chunks.append(text)
     # Join page texts with a blank line; keep a trailing newline when writing.
     result = "\n\n".join(chunk.rstrip("\n") for chunk in chunks)
@@ -238,7 +247,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_split = sub.add_parser("split", help="extract a page range into a new PDF")
     p_split.add_argument("input", type=Path, help="input PDF file")
     p_split.add_argument("--pages", required=True,
-                         help="page range, 1-based: e.g. '2-4', '3', or '1,3-5'")
+                         help="page selection, 1-based: e.g. '2-4', '3', or '1,3-5'")
     p_split.add_argument("-o", "--output", required=True, type=Path,
                          help="output PDF file")
     p_split.add_argument("--force", action="store_true",
@@ -250,7 +259,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_rotate.add_argument("--angle", type=int, choices=[90, 180, 270], default=90,
                           help="rotation in degrees clockwise (default: 90)")
     p_rotate.add_argument("--pages",
-                          help="page range, 1-based: e.g. '2-4' (default: all pages)")
+                          help="page selection, 1-based: e.g. '1,3-5' "
+                               "(default: all pages)")
     p_rotate.add_argument("-o", "--output", required=True, type=Path,
                           help="output PDF file")
     p_rotate.add_argument("--force", action="store_true",
@@ -260,7 +270,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_text = sub.add_parser("extract-text", help="extract text from a PDF")
     p_text.add_argument("input", type=Path, help="input PDF file")
     p_text.add_argument("--pages",
-                        help="page range, 1-based: e.g. '2-4' (default: all pages)")
+                        help="page selection, 1-based: e.g. '1,3-5' "
+                             "(default: all pages)")
     p_text.add_argument("--out", type=Path,
                         help="write text to this file instead of stdout")
     p_text.add_argument("--force", action="store_true",
