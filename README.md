@@ -40,6 +40,15 @@ python pdf_toolkit.py extract-text input.pdf --pages 1,3-5,8 --out text.txt
 
 # Extract text from pages 1-2 into a file
 python pdf_toolkit.py extract-text input.pdf --pages 1-2 --out text.txt
+
+# Extract text to one file per page: input-page-1.txt, input-page-2.txt, ...
+# (into the current directory, or --out-dir pages/ to choose a directory)
+python pdf_toolkit.py extract-text input.pdf --per-page
+python pdf_toolkit.py extract-text input.pdf --per-page --out-dir pages/
+
+# Per-page mode composes with --pages: only pages 1 and 3-5, in that order,
+# each in its own file named after its 1-based page number
+python pdf_toolkit.py extract-text input.pdf --pages 1,3-5 --per-page --out-dir pages/
 ```
 
 `--pages` accepts a comma-separated list where each item is a single page
@@ -49,7 +58,10 @@ A reversed range (`3-1`), page `0`, or a page beyond the document's page
 count is rejected with a clean error and no output file is written.
 
 By default the tool refuses to overwrite an existing output file; pass
-`--force` to overwrite.
+`--force` to overwrite. The same guard applies to every `--per-page` file:
+if any target file already exists the command fails before writing anything.
+`--out-dir` is created if it does not exist; `--out` and `--per-page` cannot
+be combined, and `--out-dir` requires `--per-page`.
 
 Errors (missing file, invalid PDF, out-of-range pages, encrypted PDF) are
 reported as a single clean `error: ...` line on stderr with a non-zero exit
@@ -63,8 +75,9 @@ python tests/test_pdf_toolkit.py
 
 The test script generates its own sample PDFs with reportlab (test-only
 dependency, not needed to run the tool) and checks merge page counts, split
-page ranges, comma-list page selections (`1,3-5,8`), extracted text content,
-rotation, and out-of-range / corrupt-input error handling.
+page ranges, comma-list page selections (`1,3-5,8`), extracted text content
+(including `--per-page` mode), rotation, and out-of-range / corrupt-input
+error handling.
 
 ## Honest limits
 

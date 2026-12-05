@@ -7,6 +7,7 @@ Usage:
     pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
     pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
+    pdf_toolkit.py extract-text input.pdf --per-page [--out-dir pages/]
 
 Requires Python 3.10+ and pypdf (see requirements.txt).
 No network access, no credentials, no telemetry.
@@ -34,7 +35,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.2.0"
+__version__ = "1.3.0"
 
 
 class ToolkitError(Exception):
@@ -108,6 +109,15 @@ def load_reader(path: Path) -> PdfReader:
         raise ToolkitError(
             f"{path} is encrypted: pdf-toolkit does not support encrypted PDFs"
         )
+    # pypdf resolves the page tree lazily: PdfReader() can succeed on a file
+    # whose /Pages entry points at a missing/invalid object, and the error
+    # would otherwise surface later as an uncaught traceback from
+    # reader.pages in the commands below. Force the resolution here so a
+    # broken page tree is reported with the same clean error as a bad file.
+    try:
+        len(reader.pages)
+    except PdfReadError as exc:
+        raise ToolkitError(f"cannot read {path}: not a valid PDF ({exc})") from exc
     return reader
 
 
@@ -196,11 +206,20 @@ def cmd_rotate(args: argparse.Namespace) -> int:
 
 
 def cmd_extract_text(args: argparse.Namespace) -> int:
+    if args.out and args.per_page:
+        raise ToolkitError(
+            "cannot combine --out with --per-page "
+            "(use --out-dir to choose the per-page output directory)"
+        )
+    if args.out_dir is not None and not args.per_page:
+        raise ToolkitError("--out-dir requires --per-page")
     reader = load_reader(args.input)
     if args.pages:
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
         indices = list(range(len(reader.pages)))
+    if args.per_page:
+        return extract_text_per_page(args, reader, indices)
     chunks: list[str] = []
     for idx in indices:
         try:
@@ -225,6 +244,48 @@ def cmd_extract_text(args: argparse.Namespace) -> int:
         print(f"extracted {len(indices)} page(s) -> {args.out}")
     else:
         sys.stdout.write(result + "\n")
+    return 0
+
+
+def extract_text_per_page(
+    args: argparse.Namespace, reader: PdfReader, indices: list[int]
+) -> int:
+    """Write one "<stem>-page-<N>.txt" per selected page into --out-dir."""
+    out_dir = args.out_dir or Path(".")
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ToolkitError(
+            f"cannot create output directory {out_dir}: {exc}"
+        ) from exc
+    if not out_dir.is_dir():
+        raise ToolkitError(f"output directory is not a directory: {out_dir}")
+    targets = [
+        (idx, out_dir / f"{args.input.stem}-page-{idx + 1}.txt")
+        for idx in indices
+    ]
+    # Validate every target BEFORE extracting or writing anything, so a
+    # refusal (existing file, output == input) leaves no partial output.
+    for _, target in targets:
+        check_output(target, args.force, [args.input])
+    # Extract all pages first, then write: a corrupt page aborts before
+    # any file is written, instead of leaving a half-filled directory.
+    texts: list[str] = []
+    for idx, _ in targets:
+        try:
+            text = reader.pages[idx].extract_text() or ""
+        except Exception as exc:
+            raise ToolkitError(
+                f"cannot extract text from page {idx + 1} of {args.input}: {exc}"
+            ) from exc
+        texts.append(text)
+    for (idx, target), text in zip(targets, texts):
+        try:
+            target.write_text(text.rstrip("\n") + "\n", encoding="utf-8")
+        except OSError as exc:
+            raise ToolkitError(f"cannot write {target}: {exc}") from exc
+        print(f"extracted page {idx + 1} -> {target}")
+    print(f"extracted {len(indices)} page(s) -> {out_dir}")
     return 0
 
 
@@ -274,6 +335,12 @@ def build_parser() -> argparse.ArgumentParser:
                              "(default: all pages)")
     p_text.add_argument("--out", type=Path,
                         help="write text to this file instead of stdout")
+    p_text.add_argument("--per-page", action="store_true",
+                        help="write one '<stem>-page-<N>.txt' file per page "
+                             "instead of a single combined file/stdout")
+    p_text.add_argument("--out-dir", type=Path, default=None,
+                        help="directory for --per-page files (default: current "
+                             "directory; created if it does not exist)")
     p_text.add_argument("--force", action="store_true",
                         help="overwrite --out file if it exists")
     p_text.set_defaults(func=cmd_extract_text)

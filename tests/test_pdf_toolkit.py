@@ -35,10 +35,11 @@ def make_pdf(path: Path, page_texts: list[str]) -> None:
     c.save()
 
 
-def run(*args: str, expect_fail: bool = False) -> subprocess.CompletedProcess:
+def run(*args: str, expect_fail: bool = False,
+        cwd: Path | None = None) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         [sys.executable, str(TOOL), *args],
-        capture_output=True, text=True,
+        capture_output=True, text=True, cwd=str(cwd) if cwd else None,
     )
     if expect_fail:
         assert proc.returncode != 0, f"expected failure, got success: {args}\n{proc.stdout}"
@@ -252,7 +253,91 @@ def main() -> int:
         print("PASS corrupt content stream: single clean error line, no traceback")
         passed += 1
 
-    print(f"\n{passed}/20 tests passed")
+        # 21. --per-page: one file per page, named after the 1-based page
+        # number; --out-dir is created when missing
+        pages_dir = d / "pages"
+        run("extract-text", str(b), "--per-page", "--out-dir", str(pages_dir))
+        assert not pages_dir.joinpath("b.txt").exists()
+        for n, expect in ((1, "Beta page one"), (2, "Beta page two"),
+                          (3, "Beta page three")):
+            f = pages_dir / f"b-page-{n}.txt"
+            assert f.is_file(), f"missing {f}"
+            assert expect in f.read_text(encoding="utf-8"), f.read_text(encoding="utf-8")
+        # each file holds only its own page's text
+        assert "Beta page two" not in (pages_dir / "b-page-1.txt").read_text(encoding="utf-8")
+        assert "Beta page one" not in (pages_dir / "b-page-3.txt").read_text(encoding="utf-8")
+        print("PASS extract-text --per-page --out-dir: 3 files, one per page, correct content, dir created")
+        passed += 1
+
+        # 22. --per-page composes with --pages: only selected pages, files
+        # named by page number; default --out-dir is the current directory
+        run("extract-text", str(b), "--pages", "3,1", "--per-page", cwd=d)
+        assert (d / "b-page-1.txt").is_file()
+        assert (d / "b-page-3.txt").is_file()
+        assert not (d / "b-page-2.txt").exists()
+        assert "Beta page one" in (d / "b-page-1.txt").read_text(encoding="utf-8")
+        assert "Beta page three" in (d / "b-page-3.txt").read_text(encoding="utf-8")
+        print("PASS extract-text --per-page --pages 3,1: only pages 1 and 3, default out-dir is cwd")
+        passed += 1
+
+        # 23. --per-page overwrite guard: an existing target blocks the whole
+        # run (no partial output); --force overwrites
+        guard_dir = d / "guard"
+        guard_dir.mkdir()
+        sentinel = guard_dir / "b-page-2.txt"
+        sentinel.write_text("keep me\n", encoding="utf-8")
+        proc = run("extract-text", str(b), "--per-page", "--out-dir",
+                   str(guard_dir), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert sentinel.read_text(encoding="utf-8") == "keep me\n"
+        assert not (guard_dir / "b-page-1.txt").exists()
+        assert not (guard_dir / "b-page-3.txt").exists()
+        run("extract-text", str(b), "--per-page", "--out-dir", str(guard_dir),
+            "--force")
+        assert "Beta page two" in sentinel.read_text(encoding="utf-8")
+        assert (guard_dir / "b-page-1.txt").is_file()
+        print("PASS --per-page overwrite guard: refuses without --force (no partial output), works with --force")
+        passed += 1
+
+        # 24. --out and --per-page cannot be combined; --out-dir needs --per-page
+        proc = run("extract-text", str(b), "--per-page", "--out", str(d / "x.txt"),
+                   expect_fail=True)
+        assert "cannot combine --out with --per-page" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        proc = run("extract-text", str(b), "--out-dir", str(d / "pages2"),
+                   expect_fail=True)
+        assert "--out-dir requires --per-page" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "pages2").exists()
+        print("PASS --per-page/--out conflict and --out-dir without --per-page rejected cleanly")
+        passed += 1
+
+        # 25. REGRESSION: a PDF whose catalog /Pages points at a missing
+        # object must fail with one clean error line, not a traceback
+        # (was: pypdf resolved the page tree lazily, so PdfReadError escaped
+        # from reader.pages inside the commands)
+        import re as _re
+        raw_b = b.read_bytes()
+        m = _re.search(rb"/Pages \d+ 0 R", raw_b)
+        assert m, "no /Pages reference found in sample PDF"
+        broken = d / "broken-pages.pdf"
+        broken.write_bytes(
+            raw_b[:m.start()] + b"/Pages 99 0 R" + raw_b[m.end():]
+        )
+        for cmd_args in (
+            ("extract-text", str(broken)),
+            ("split", str(broken), "--pages", "1", "-o", str(d / "bp.pdf")),
+            ("merge", str(broken), "-o", str(d / "bm.pdf")),
+        ):
+            proc = run(*cmd_args, expect_fail=True)
+            assert proc.stderr.strip().startswith("error: cannot read"), proc.stderr
+            assert "Traceback" not in proc.stderr, proc.stderr
+        assert not (d / "bp.pdf").exists() and not (d / "bm.pdf").exists()
+        print("PASS broken /Pages reference: clean 'error: cannot read ...' for extract-text, split, merge (was: traceback)")
+        passed += 1
+
+    print(f"\n{passed}/25 tests passed")
     return 0
 
 
