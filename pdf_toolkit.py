@@ -8,6 +8,7 @@ Usage:
     pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
     pdf_toolkit.py extract-text input.pdf --per-page [--out-dir pages/]
+    pdf_toolkit.py info input.pdf
 
 Requires Python 3.10+ and pypdf (see requirements.txt).
 No network access, no credentials, no telemetry.
@@ -35,7 +36,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 
 class ToolkitError(Exception):
@@ -187,6 +188,10 @@ def cmd_split(args: argparse.Namespace) -> int:
 def cmd_rotate(args: argparse.Namespace) -> int:
     check_output(args.output, args.force, [args.input])
     reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        # Merge refuses an empty PDF ("nothing to merge"); rotating one
+        # used to silently write a 0-page PDF and exit 0 instead.
+        raise ToolkitError("nothing to rotate: input is an empty PDF")
     if args.pages:
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
@@ -289,10 +294,49 @@ def extract_text_per_page(
     return 0
 
 
+def cmd_info(args: argparse.Namespace) -> int:
+    """Print a PDF's page count, file size, and document metadata.
+
+    Only metadata fields that are actually present are shown — a PDF
+    with no title simply has no "Title:" line, rather than an empty
+    one. Metadata that cannot be read (a malformed /Info dictionary)
+    is reported as unreadable instead of crashing.
+    """
+    reader = load_reader(args.input)
+    try:
+        size = args.input.stat().st_size
+    except OSError as exc:
+        raise ToolkitError(f"cannot stat {args.input}: {exc}") from exc
+    print(f"{args.input}: {len(reader.pages)} page(s), {size} byte(s)")
+    try:
+        meta = reader.metadata
+    except Exception:  # noqa: BLE001 - any malformed /Info is "unreadable"
+        print("Metadata: unreadable")
+        return 0
+    if meta is None:
+        return 0
+    for label, value in (
+        ("Title", meta.title),
+        ("Author", meta.author),
+        ("Creator", meta.creator),
+        ("Producer", meta.producer),
+        ("Subject", meta.subject),
+        ("Keywords", meta.keywords),
+        ("Created", meta.creation_date),
+        ("Modified", meta.modification_date),
+    ):
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            print(f"{label}: {text}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, rotate, and extract text from PDF files (offline).",
+        description="Merge, split, rotate, extract text from, and inspect PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -344,6 +388,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_text.add_argument("--force", action="store_true",
                         help="overwrite --out file if it exists")
     p_text.set_defaults(func=cmd_extract_text)
+
+    p_info = sub.add_parser("info", help="show page count and metadata for a PDF")
+    p_info.add_argument("input", type=Path, help="input PDF file")
+    p_info.set_defaults(func=cmd_info)
 
     return parser
 

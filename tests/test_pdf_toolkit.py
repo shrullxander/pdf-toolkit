@@ -337,7 +337,58 @@ def main() -> int:
         print("PASS broken /Pages reference: clean 'error: cannot read ...' for extract-text, split, merge (was: traceback)")
         passed += 1
 
-    print(f"\n{passed}/25 tests passed")
+        # 26. info: page count, file size, and metadata when present;
+        # fields that are absent are omitted, not printed empty
+        meta_pdf = d / "meta.pdf"
+        c = canvas.Canvas(str(meta_pdf), pagesize=letter)
+        c.setTitle("Quarterly Report")
+        c.setAuthor("Simple")
+        c.drawString(72, 720, "Meta page one")
+        c.showPage()
+        c.drawString(72, 720, "Meta page two")
+        c.showPage()
+        c.save()
+        proc = run("info", str(meta_pdf))
+        assert "2 page(s)" in proc.stdout, proc.stdout
+        assert "byte(s)" in proc.stdout, proc.stdout
+        assert "Title: Quarterly Report" in proc.stdout, proc.stdout
+        assert "Author: Simple" in proc.stdout, proc.stdout
+        # reportlab leaves Keywords empty, so it must be omitted
+        assert "Keywords:" not in proc.stdout, proc.stdout
+        # a PDF with no /Info dictionary at all: only the summary line
+        from pypdf import PdfWriter
+        nometa = d / "nometa.pdf"
+        w = PdfWriter()
+        w.add_blank_page(612, 792)
+        with nometa.open("wb") as fh:
+            w.write(fh)
+        proc = run("info", str(nometa))
+        assert "1 page(s)" in proc.stdout, proc.stdout
+        # pypdf's writer stamps Producer, but Title/Author are absent
+        # and must be omitted, not printed empty
+        assert "Producer: pypdf" in proc.stdout, proc.stdout
+        assert "Title:" not in proc.stdout, proc.stdout
+        assert "Author:" not in proc.stdout, proc.stdout
+        proc = run("info", str(d / "nope.pdf"), expect_fail=True)
+        assert "file not found" in proc.stderr and "Traceback" not in proc.stderr
+        print("PASS info: page count + size + title/author when present, absent fields omitted")
+        passed += 1
+
+        # 27. REGRESSION: rotating an empty PDF must fail cleanly, like
+        # merge does (was: silently wrote a 0-page PDF and exited 0)
+        empty = d / "empty.pdf"
+        _w = PdfWriter()
+        with empty.open("wb") as fh:
+            _w.write(fh)
+        proc = run("rotate", str(empty), "-o", str(d / "r-empty.pdf"),
+                   expect_fail=True)
+        assert "nothing to rotate" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr, proc.stderr
+        assert not (d / "r-empty.pdf").exists()
+        print("PASS rotate empty PDF: clean 'nothing to rotate' error, no file written")
+        passed += 1
+
+    print(f"\n{passed}/27 tests passed")
     return 0
 
 

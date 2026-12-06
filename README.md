@@ -41,6 +41,10 @@ python pdf_toolkit.py extract-text input.pdf --pages 1,3-5,8 --out text.txt
 # Extract text from pages 1-2 into a file
 python pdf_toolkit.py extract-text input.pdf --pages 1-2 --out text.txt
 
+# Show page count, file size, and metadata (title, author, ...) —
+# only fields that are actually present are printed
+python pdf_toolkit.py info input.pdf
+
 # Extract text to one file per page: input-page-1.txt, input-page-2.txt, ...
 # (into the current directory, or --out-dir pages/ to choose a directory)
 python pdf_toolkit.py extract-text input.pdf --per-page
@@ -76,8 +80,9 @@ python tests/test_pdf_toolkit.py
 The test script generates its own sample PDFs with reportlab (test-only
 dependency, not needed to run the tool) and checks merge page counts, split
 page ranges, comma-list page selections (`1,3-5,8`), extracted text content
-(including `--per-page` mode), rotation, and out-of-range / corrupt-input
-error handling.
+(including `--per-page` mode), rotation, the `info` command (page count,
+size, title/author when present), and out-of-range / corrupt-input /
+empty-PDF error handling.
 
 ## Honest limits
 
