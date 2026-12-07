@@ -41,6 +41,16 @@ python pdf_toolkit.py extract-text input.pdf --pages 1,3-5,8 --out text.txt
 # Extract text from pages 1-2 into a file
 python pdf_toolkit.py extract-text input.pdf --pages 1-2 --out text.txt
 
+# Set the title and author (other metadata is preserved)
+python pdf_toolkit.py metadata input.pdf --title "Quarterly Report" --author "Simple" -o tagged.pdf
+
+# Clear one field with an empty string; strip all metadata with --clear
+python pdf_toolkit.py metadata input.pdf --author "" -o untitled.pdf
+python pdf_toolkit.py metadata input.pdf --clear -o clean.pdf
+
+# --clear composes with field options: strip everything, then set a title
+python pdf_toolkit.py metadata input.pdf --clear --title "Quarterly Report" -o clean.pdf
+
 # Show page count, file size, and metadata (title, author, ...) —
 # only fields that are actually present are printed
 python pdf_toolkit.py info input.pdf
@@ -81,8 +91,9 @@ The test script generates its own sample PDFs with reportlab (test-only
 dependency, not needed to run the tool) and checks merge page counts, split
 page ranges, comma-list page selections (`1,3-5,8`), extracted text content
 (including `--per-page` mode), rotation, the `info` command (page count,
-size, title/author when present), and out-of-range / corrupt-input /
-empty-PDF error handling.
+size, title/author when present), the `metadata` command (set, clear one
+field, strip all), and out-of-range / corrupt-input / empty-PDF error
+handling.
 
 ## Honest limits
 
@@ -92,6 +103,12 @@ empty-PDF error handling.
   spaces, and extraction will reflect that.
 - **No encrypted PDFs.** Password-protected files are rejected with a clean
   error; there is no password option.
+- **Metadata is limited to the /Info dictionary.** `metadata` sets title,
+  author, subject, keywords, and creator, and preserves the other fields
+  (producer, creation/modification dates) unless `--clear` is used. Other
+  /Info entries are dropped, and pypdf always stamps `Producer: pypdf` on
+  files it writes — so a `--clear` output still carries that one line.
+  It does not edit XMP metadata.
 - **No editing beyond rotation.** It does not reorder (beyond a split selection),
   compress, redact, annotate, or fill forms. It does not preserve
   interactive form fields, JavaScript, or attachments when merging/splitting/rotating

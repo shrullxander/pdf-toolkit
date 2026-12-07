@@ -388,7 +388,98 @@ def main() -> int:
         print("PASS rotate empty PDF: clean 'nothing to rotate' error, no file written")
         passed += 1
 
-    print(f"\n{passed}/27 tests passed")
+        # 28. metadata: set title + author; other fields preserved,
+        # pages and text intact; --clear strips title/author
+        tagged = d / "tagged.pdf"
+        run("metadata", str(meta_pdf), "--title", "Annual Report",
+            "--author", "Someone Else", "-o", str(tagged))
+        assert page_count(tagged) == 2
+        assert "Meta page one" in page_text(tagged, 0)
+        m = PdfReader(str(tagged)).metadata
+        assert m.title == "Annual Report", m.title
+        assert m.author == "Someone Else", m.author
+        # producer and creation date carried over from the original
+        assert m.producer == "ReportLab PDF Library - (opensource)", m.producer
+        assert m.creation_date is not None
+        proc = run("info", str(tagged))
+        assert "Title: Annual Report" in proc.stdout, proc.stdout
+        assert "Author: Someone Else" in proc.stdout, proc.stdout
+        print("PASS metadata --title/--author: fields set, producer + dates + pages preserved")
+        passed += 1
+
+        # 29. metadata --clear strips title/author; empty string clears
+        # one field only; pypdf still stamps Producer on its output
+        clean = d / "clean.pdf"
+        run("metadata", str(meta_pdf), "--clear", "-o", str(clean))
+        m = PdfReader(str(clean)).metadata
+        assert m.title is None and m.author is None, dict(m) if m else None
+        assert m.producer == "pypdf", m.producer
+        assert page_count(clean) == 2
+        proc = run("info", str(clean))
+        assert "Title:" not in proc.stdout and "Author:" not in proc.stdout
+        cleared_one = d / "cleared-one.pdf"
+        run("metadata", str(meta_pdf), "--author", "", "-o", str(cleared_one))
+        m = PdfReader(str(cleared_one)).metadata
+        assert m.title == "Quarterly Report", m.title
+        assert m.author in (None, ""), m.author
+        # --clear composes with field options: clean slate, then set title
+        reclean = d / "reclean.pdf"
+        run("metadata", str(meta_pdf), "--clear", "--title", "Fresh",
+            "-o", str(reclean))
+        m = PdfReader(str(reclean)).metadata
+        assert m.title == "Fresh" and m.author is None, dict(m) if m else None
+        print("PASS metadata --clear strips all (Producer: pypdf remains); --author '' clears one field; --clear + --title composes")
+        passed += 1
+
+        # 30. metadata with no fields and no --clear is rejected cleanly
+        proc = run("metadata", str(meta_pdf), "-o", str(d / "m-none.pdf"),
+                   expect_fail=True)
+        assert "nothing to set" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "m-none.pdf").exists()
+        proc = run("metadata", str(meta_pdf), "--title", "T",
+                   "-o", str(meta_pdf), expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        print("PASS metadata with nothing to set rejected; output==input refused")
+        passed += 1
+
+        # 31. REGRESSION: `info` on a PDF whose /CreationDate is not a
+        # valid PDF date must not traceback (was: uncaught exception from
+        # meta.creation_date, since only reader.metadata was guarded)
+        raw_meta = meta_pdf.read_bytes()
+        mm = re.search(rb"/CreationDate \(D:[^)]*\)", raw_meta)
+        assert mm, "no /CreationDate found in sample PDF"
+        baddate = d / "baddate.pdf"
+        baddate.write_bytes(
+            raw_meta[:mm.start()] + b"/CreationDate (garbage-not-a-date)"
+            + raw_meta[mm.end():]
+        )
+        proc = run("info", str(baddate))
+        assert "Traceback" not in proc.stderr, proc.stderr
+        assert "Title: Quarterly Report" in proc.stdout, proc.stdout
+        assert "Author: Simple" in proc.stdout, proc.stdout
+        assert "Metadata: partially unreadable" in proc.stdout, proc.stdout
+        # metadata command on the same file still works (raw dates pass through)
+        retagged = d / "retagged.pdf"
+        run("metadata", str(baddate), "--title", "Fixed", "-o", str(retagged))
+        assert PdfReader(str(retagged)).metadata.title == "Fixed"
+        print("PASS info with malformed /CreationDate: readable fields shown + 'partially unreadable', no traceback; metadata still works")
+        passed += 1
+
+        # 32. metadata preserves creation date as a valid, parseable PDF
+        # date (was a risk: passing datetime through add_metadata would
+        # store str(datetime), not a PDF date; raw strings pass through)
+        # NOTE: raw bytes are not matched — pypdf octal-escapes :, +, '
+        # inside literal strings, so the check goes through the parser.
+        orig_date = PdfReader(str(meta_pdf)).metadata.creation_date
+        kept_date = PdfReader(str(tagged)).metadata.creation_date
+        assert orig_date is not None and kept_date == orig_date, (
+            f"creation date changed: {orig_date!r} -> {kept_date!r}"
+        )
+        print("PASS metadata preserves a valid /CreationDate")
+        passed += 1
+
+    print(f"\n{passed}/32 tests passed")
     return 0
 
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""pdf-toolkit: a small offline CLI to merge, split, rotate, and extract text
-from PDFs.
+"""pdf-toolkit: a small offline CLI to merge, split, rotate, extract text
+from, and set metadata on PDFs.
 
 Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
@@ -9,6 +9,7 @@ Usage:
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
     pdf_toolkit.py extract-text input.pdf --per-page [--out-dir pages/]
     pdf_toolkit.py info input.pdf
+    pdf_toolkit.py metadata input.pdf [--title T] [--author A] [--clear] -o out.pdf
 
 Requires Python 3.10+ and pypdf (see requirements.txt).
 No network access, no credentials, no telemetry.
@@ -36,7 +37,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 
 class ToolkitError(Exception):
@@ -315,28 +316,112 @@ def cmd_info(args: argparse.Namespace) -> int:
         return 0
     if meta is None:
         return 0
-    for label, value in (
-        ("Title", meta.title),
-        ("Author", meta.author),
-        ("Creator", meta.creator),
-        ("Producer", meta.producer),
-        ("Subject", meta.subject),
-        ("Keywords", meta.keywords),
-        ("Created", meta.creation_date),
-        ("Modified", meta.modification_date),
+    # Read each field separately: one malformed value (e.g. a /CreationDate
+    # that is not a valid PDF date) used to raise out of this loop as an
+    # uncaught traceback, killing `info` even though the other fields were
+    # fine. A bad field is now skipped and reported instead.
+    unreadable = False
+    for label, attr in (
+        ("Title", "title"),
+        ("Author", "author"),
+        ("Creator", "creator"),
+        ("Producer", "producer"),
+        ("Subject", "subject"),
+        ("Keywords", "keywords"),
+        ("Created", "creation_date"),
+        ("Modified", "modification_date"),
     ):
+        try:
+            value = getattr(meta, attr)
+        except Exception:  # noqa: BLE001 - one bad field must not kill the rest
+            unreadable = True
+            continue
         if value is None:
             continue
         text = str(value).strip()
         if text:
             print(f"{label}: {text}")
+    if unreadable:
+        print("Metadata: partially unreadable")
+    return 0
+
+
+def cmd_metadata(args: argparse.Namespace) -> int:
+    """Set document metadata fields (title, author, ...) on a copy of a PDF.
+
+    Without --clear, existing metadata is preserved and only the given
+    fields are replaced (creation/modification dates and producer carry
+    over untouched). An empty-string value clears that one field.
+    With --clear, all document metadata is stripped first; fields given
+    alongside --clear are then set on the clean slate. Note pypdf always
+    stamps /Producer on files it writes, so a "cleared" PDF still carries
+    "Producer: pypdf" — see the README.
+    """
+    fields = {
+        "/Title": args.title,
+        "/Author": args.author,
+        "/Subject": args.subject,
+        "/Keywords": args.keywords,
+        "/Creator": args.creator,
+    }
+    given = {key: value for key, value in fields.items() if value is not None}
+    if not given and not args.clear:
+        raise ToolkitError(
+            "nothing to set: pass --title, --author, --subject, "
+            "--keywords, --creator, or --clear"
+        )
+    check_output(args.output, args.force, [args.input])
+    reader = load_reader(args.input)
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+    info: dict[str, str] = {}
+    if not args.clear:
+        try:
+            meta = reader.metadata
+        except Exception:  # noqa: BLE001 - malformed /Info: start from empty
+            meta = None
+        if meta is not None:
+            # Read the raw /Info values, not the parsed properties: the
+            # parsed creation_date is a datetime, and passing that through
+            # add_metadata would store str(datetime) — not a valid PDF
+            # date. The raw strings are valid as-is.
+            for key in (
+                "/Title", "/Author", "/Creator", "/Producer",
+                "/Subject", "/Keywords", "/CreationDate", "/ModDate",
+            ):
+                try:
+                    value = meta.get(key)
+                except Exception:  # noqa: BLE001 - one bad entry: skip it
+                    continue
+                if value is not None:
+                    info[key] = str(value)
+    for key, value in given.items():
+        if value == "":
+            info.pop(key, None)
+        else:
+            info[key] = value
+    writer.add_metadata(info)
+    write_pdf(writer, args.output)
+    if args.clear and not given:
+        print(
+            f"cleared metadata ({len(reader.pages)} page(s)) -> {args.output} "
+            "(output still carries Producer: pypdf)"
+        )
+    else:
+        changed = ", ".join(
+            f"{key[1:]}={value!r}" for key, value in given.items()
+        )
+        print(
+            f"set {changed} ({len(reader.pages)} page(s)) -> {args.output}"
+        )
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, rotate, extract text from, and inspect PDF files (offline).",
+        description="Merge, split, rotate, extract text from, inspect, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -392,6 +477,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_info = sub.add_parser("info", help="show page count and metadata for a PDF")
     p_info.add_argument("input", type=Path, help="input PDF file")
     p_info.set_defaults(func=cmd_info)
+
+    p_meta = sub.add_parser(
+        "metadata", help="set or clear document metadata (title, author, ...)")
+    p_meta.add_argument("input", type=Path, help="input PDF file")
+    p_meta.add_argument("--title", default=None,
+                        help="set the document title (empty string clears it)")
+    p_meta.add_argument("--author", default=None,
+                        help="set the document author (empty string clears it)")
+    p_meta.add_argument("--subject", default=None,
+                        help="set the document subject (empty string clears it)")
+    p_meta.add_argument("--keywords", default=None,
+                        help="set the document keywords (empty string clears them)")
+    p_meta.add_argument("--creator", default=None,
+                        help="set the document creator (empty string clears it)")
+    p_meta.add_argument("--clear", action="store_true",
+                        help="strip all existing metadata first (fields given "
+                             "alongside --clear are then set on the clean slate)")
+    p_meta.add_argument("-o", "--output", required=True, type=Path,
+                        help="output PDF file")
+    p_meta.add_argument("--force", action="store_true",
+                        help="overwrite the output file if it exists")
+    p_meta.set_defaults(func=cmd_metadata)
 
     return parser
 
