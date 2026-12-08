@@ -6,18 +6,21 @@ Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
     pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
     pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
+    pdf_toolkit.py watermark input.pdf --text DRAFT -o marked.pdf
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
     pdf_toolkit.py extract-text input.pdf --per-page [--out-dir pages/]
     pdf_toolkit.py info input.pdf
     pdf_toolkit.py metadata input.pdf [--title T] [--author A] [--clear] -o out.pdf
 
-Requires Python 3.10+ and pypdf (see requirements.txt).
+Requires Python 3.10+, pypdf, and reportlab for the watermark command
+(see requirements.txt).
 No network access, no credentials, no telemetry.
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import logging
 import re
 import sys
@@ -37,7 +40,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 
 class ToolkitError(Exception):
@@ -153,7 +156,9 @@ def write_pdf(writer: PdfWriter, output: Path) -> None:
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
-    check_output(args.output, args.force, args.inputs)
+    # Load inputs BEFORE the output check: a missing input must report
+    # "file not found", not "output already exists" when the output file
+    # happens to exist too (was: check_output ran first and misreported it).
     writer = PdfWriter()
     readers: list[PdfReader] = []  # keep alive: pages read lazily from them
     total = 0
@@ -164,6 +169,7 @@ def cmd_merge(args: argparse.Namespace) -> int:
             writer.add_page(page)
         total += len(reader.pages)
         print(f"added {len(reader.pages)} page(s) from {input_path}")
+    check_output(args.output, args.force, args.inputs)
     if total == 0:
         raise ToolkitError("nothing to merge: all inputs are empty PDFs")
     write_pdf(writer, args.output)
@@ -172,8 +178,10 @@ def cmd_merge(args: argparse.Namespace) -> int:
 
 
 def cmd_split(args: argparse.Namespace) -> int:
-    check_output(args.output, args.force, [args.input])
+    # Load the input before the output check (see cmd_merge): a missing
+    # input must report "file not found", not "output already exists".
     reader = load_reader(args.input)
+    check_output(args.output, args.force, [args.input])
     indices = parse_page_spec(args.pages, len(reader.pages))
     writer = PdfWriter()
     for idx in indices:
@@ -187,8 +195,10 @@ def cmd_split(args: argparse.Namespace) -> int:
 
 
 def cmd_rotate(args: argparse.Namespace) -> int:
-    check_output(args.output, args.force, [args.input])
+    # Load the input before the output check (see cmd_merge): a missing
+    # input must report "file not found", not "output already exists".
     reader = load_reader(args.input)
+    check_output(args.output, args.force, [args.input])
     if len(reader.pages) == 0:
         # Merge refuses an empty PDF ("nothing to merge"); rotating one
         # used to silently write a 0-page PDF and exit 0 instead.
@@ -295,6 +305,97 @@ def extract_text_per_page(
     return 0
 
 
+def parse_hex_color(value: str) -> tuple[float, float, float]:
+    """Parse an RRGGBB hex colour (with or without a leading '#')."""
+    text = value.lstrip("#")
+    if len(text) != 6 or any(ch not in "0123456789abcdefABCDEF" for ch in text):
+        raise ToolkitError(
+            f"invalid --color {value!r}: expected 6 hex digits, e.g. '808080'"
+        )
+    return tuple(int(text[i:i + 2], 16) / 255 for i in (0, 2, 4))  # type: ignore[return-value]
+
+
+def build_watermark_page(
+    width: float, height: float, text: str, opacity: float,
+    angle: float, font_size: float,
+    color: tuple[float, float, float],
+):
+    """Render one watermark overlay page with reportlab (imported lazily:
+    only the watermark command needs it, the rest of the tool runs on
+    pypdf alone)."""
+    try:
+        from reportlab.pdfgen import canvas
+    except ImportError as exc:  # pragma: no cover - exercised by missing-dep runs
+        raise ToolkitError(
+            "watermark needs reportlab: pip install -r requirements.txt"
+        ) from exc
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(width, height))
+    c.saveState()
+    c.setFillAlpha(opacity)
+    c.setFillColorRGB(*color)
+    c.setFont("Helvetica-Bold", font_size)
+    c.translate(width / 2, height / 2)
+    c.rotate(angle)
+    c.drawCentredString(0, 0, text)
+    c.restoreState()
+    c.showPage()
+    c.save()
+    buf.seek(0)
+    return PdfReader(buf).pages[0]
+
+
+def cmd_watermark(args: argparse.Namespace) -> int:
+    """Overlay diagonal watermark text on selected pages of a PDF.
+
+    The text is drawn on top of the page content, centred and rotated
+    (default 45 degrees, 25% opacity, grey). Original text and page
+    count are preserved; only the selected pages are marked.
+    """
+    if not args.text.strip():
+        raise ToolkitError("--text must not be empty")
+    if not 0 < args.opacity <= 1:
+        raise ToolkitError(
+            f"invalid --opacity {args.opacity}: must be between 0 and 1"
+        )
+    if args.font_size <= 0:
+        raise ToolkitError(
+            f"invalid --font-size {args.font_size}: must be greater than 0"
+        )
+    color = parse_hex_color(args.color)
+    reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        raise ToolkitError("nothing to watermark: input is an empty PDF")
+    check_output(args.output, args.force, [args.input])
+    if args.pages:
+        indices = parse_page_spec(args.pages, len(reader.pages))
+    else:
+        indices = list(range(len(reader.pages)))
+    mark = set(indices)
+    # One overlay per distinct page size: pages in a document usually
+    # share a size, so this avoids re-rendering the same overlay.
+    overlays: dict[tuple[float, float], object] = {}
+    writer = PdfWriter()
+    for i, page in enumerate(reader.pages):
+        # Attach to the writer BEFORE merging: pypdf >= 7 refuses
+        # merge_page/replace_contents on a page with no writer.
+        writer.add_page(page)
+        if i in mark:
+            size = (float(page.mediabox.width), float(page.mediabox.height))
+            if size not in overlays:
+                overlays[size] = build_watermark_page(
+                    size[0], size[1], args.text, args.opacity,
+                    args.angle, args.font_size, color,
+                )
+            writer.pages[i].merge_page(overlays[size])  # type: ignore[arg-type]
+    write_pdf(writer, args.output)
+    print(
+        f"watermarked {len(indices)} page(s) with {args.text!r} "
+        f"-> {args.output}"
+    )
+    return 0
+
+
 def cmd_info(args: argparse.Namespace) -> int:
     """Print a PDF's page count, file size, and document metadata.
 
@@ -370,8 +471,10 @@ def cmd_metadata(args: argparse.Namespace) -> int:
             "nothing to set: pass --title, --author, --subject, "
             "--keywords, --creator, or --clear"
         )
-    check_output(args.output, args.force, [args.input])
+    # Load the input before the output check (see cmd_merge): a missing
+    # input must report "file not found", not "output already exists".
     reader = load_reader(args.input)
+    check_output(args.output, args.force, [args.input])
     writer = PdfWriter()
     for page in reader.pages:
         writer.add_page(page)
@@ -421,7 +524,7 @@ def cmd_metadata(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, rotate, extract text from, inspect, and set metadata on PDF files (offline).",
+        description="Merge, split, rotate, watermark, extract text from, inspect, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -473,6 +576,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_text.add_argument("--force", action="store_true",
                         help="overwrite --out file if it exists")
     p_text.set_defaults(func=cmd_extract_text)
+
+    p_mark = sub.add_parser(
+        "watermark", help="overlay watermark text on pages of a PDF")
+    p_mark.add_argument("input", type=Path, help="input PDF file")
+    p_mark.add_argument("--text", required=True,
+                        help="watermark text, e.g. 'DRAFT'")
+    p_mark.add_argument("--pages",
+                        help="page selection, 1-based: e.g. '1,3-5' "
+                             "(default: all pages)")
+    p_mark.add_argument("--opacity", type=float, default=0.25,
+                        help="watermark opacity, 0-1 (default: 0.25)")
+    p_mark.add_argument("--angle", type=float, default=45,
+                        help="rotation in degrees (default: 45)")
+    p_mark.add_argument("--font-size", type=float, default=48,
+                        help="watermark font size in points (default: 48)")
+    p_mark.add_argument("--color", default="808080",
+                        help="watermark colour as 6 hex digits, e.g. 'FF0000' "
+                             "(default: 808080 grey)")
+    p_mark.add_argument("-o", "--output", required=True, type=Path,
+                        help="output PDF file")
+    p_mark.add_argument("--force", action="store_true",
+                        help="overwrite the output file if it exists")
+    p_mark.set_defaults(func=cmd_watermark)
 
     p_info = sub.add_parser("info", help="show page count and metadata for a PDF")
     p_info.add_argument("input", type=Path, help="input PDF file")

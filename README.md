@@ -1,7 +1,10 @@
 # pdf-toolkit
 
 A small offline command-line tool to merge PDFs, split out a page range,
-rotate pages, and extract text. One file, one dependency ([pypdf](https://pypdf.readthedocs.io/)).
+rotate pages, overlay a watermark, and extract text. One file, two
+dependencies ([pypdf](https://pypdf.readthedocs.io/) and
+[reportlab](https://www.reportlab.com/) — reportlab is only needed for the
+watermark command).
 
 ## Install
 
@@ -11,7 +14,7 @@ Requires Python 3.10+.
 pip install -r requirements.txt
 ```
 
-Or just `pip install pypdf`.
+Or just `pip install pypdf reportlab` (reportlab is only needed for `watermark`).
 
 ## Usage
 
@@ -31,6 +34,13 @@ python pdf_toolkit.py extract-text input.pdf
 
 # Rotate all pages 90 degrees clockwise (default angle)
 python pdf_toolkit.py rotate input.pdf -o rotated.pdf
+
+# Overlay "DRAFT" diagonally on every page (25% opacity, 45 degrees, grey)
+python pdf_toolkit.py watermark input.pdf --text DRAFT -o marked.pdf
+
+# Watermark only page 2, red, half opaque, 30 degrees, larger text
+python pdf_toolkit.py watermark input.pdf --text CONFIDENTIAL --pages 2 \
+    --opacity 0.5 --angle 30 --color FF0000 --font-size 72 -o marked.pdf
 
 # Rotate only pages 1 and 3 by 180 degrees (comma list, same syntax)
 python pdf_toolkit.py rotate input.pdf --angle 180 --pages 1,3 -o rotated.pdf
@@ -90,10 +100,12 @@ python tests/test_pdf_toolkit.py
 The test script generates its own sample PDFs with reportlab (test-only
 dependency, not needed to run the tool) and checks merge page counts, split
 page ranges, comma-list page selections (`1,3-5,8`), extracted text content
-(including `--per-page` mode), rotation, the `info` command (page count,
+(including `--per-page` mode), rotation, the `watermark` command (all pages,
+`--pages` selection, `--opacity`/`--angle`/`--color`/`--font-size` options,
+bad-option rejection, empty-PDF handling), the `info` command (page count,
 size, title/author when present), the `metadata` command (set, clear one
-field, strip all), and out-of-range / corrupt-input / empty-PDF error
-handling.
+field, strip all), and out-of-range / corrupt-input / empty-PDF / missing-
+input-with-existing-output error handling.
 
 ## Honest limits
 
@@ -109,6 +121,10 @@ handling.
   /Info entries are dropped, and pypdf always stamps `Producer: pypdf` on
   files it writes — so a `--clear` output still carries that one line.
   It does not edit XMP metadata.
+- **Watermark is an overlay, not a flatten.** The watermark text is drawn
+  on top of the page content as a real text layer, so it stays extractable
+  (and removable by another PDF tool) — it is a visible mark, not a burn-in.
+  It needs reportlab installed; every other command runs on pypdf alone.
 - **No editing beyond rotation.** It does not reorder (beyond a split selection),
   compress, redact, annotate, or fill forms. It does not preserve
   interactive form fields, JavaScript, or attachments when merging/splitting/rotating

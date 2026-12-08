@@ -479,7 +479,82 @@ def main() -> int:
         print("PASS metadata preserves a valid /CreationDate")
         passed += 1
 
-    print(f"\n{passed}/32 tests passed")
+        # 33. watermark: text overlaid on all pages by default, original
+        # text and page count preserved
+        marked = d / "marked.pdf"
+        run("watermark", str(b), "--text", "DRAFT", "-o", str(marked))
+        assert page_count(marked) == 3
+        for i in range(3):
+            assert "DRAFT" in page_text(marked, i), page_text(marked, i)
+        assert "Beta page one" in page_text(marked, 0)
+        assert "Beta page three" in page_text(marked, 2)
+        print("PASS watermark: 'DRAFT' on all 3 pages, original text + page count preserved")
+        passed += 1
+
+        # 34. watermark --pages: only the selected page is marked
+        marked2 = d / "marked2.pdf"
+        run("watermark", str(b), "--text", "CONFIDENTIAL", "--pages", "2",
+            "--opacity", "0.5", "--angle", "30", "--color", "FF0000",
+            "-o", str(marked2))
+        assert page_count(marked2) == 3
+        assert "CONFIDENTIAL" not in page_text(marked2, 0)
+        assert "CONFIDENTIAL" in page_text(marked2, 1)
+        assert "CONFIDENTIAL" not in page_text(marked2, 2)
+        assert "Beta page two" in page_text(marked2, 1)
+        print("PASS watermark --pages 2 --opacity 0.5 --angle 30 --color FF0000: only page 2 marked")
+        passed += 1
+
+        # 35. watermark rejects bad --opacity / --color cleanly, no file written
+        for bad_args in (
+            ("--opacity", "1.5"), ("--opacity", "0"), ("--color", "ZZZZZZ"),
+            ("--color", "12345"), ("--font-size", "0"),
+        ):
+            proc = run("watermark", str(b), "--text", "X", *bad_args,
+                       "-o", str(d / "badmark.pdf"), expect_fail=True)
+            assert proc.stderr.strip().startswith("error: invalid"), proc.stderr
+            assert "Traceback" not in proc.stderr
+            assert not (d / "badmark.pdf").exists()
+        proc = run("watermark", str(b), "--text", "   ",
+                   "-o", str(d / "badmark.pdf"), expect_fail=True)
+        assert "must not be empty" in proc.stderr, proc.stderr
+        assert not (d / "badmark.pdf").exists()
+        # ... and the overwrite guard still applies to watermark output
+        proc = run("watermark", str(b), "--text", "X", "-o", str(marked),
+                   expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        print("PASS watermark bad --opacity/--color/--font-size/empty --text rejected cleanly; overwrite guard applies")
+        passed += 1
+
+        # 36. REGRESSION: missing input + existing output must report
+        # "file not found", not "output already exists" (was: the output
+        # check ran before the input was loaded in merge/split/rotate/
+        # metadata, so the wrong error fired and the real problem hid)
+        sentinel = d / "sentinel.pdf"
+        sentinel.write_bytes(merged.read_bytes())
+        for cmd_args in (
+            ("merge", str(d / "nope.pdf"), "-o", str(sentinel)),
+            ("split", str(d / "nope.pdf"), "--pages", "1", "-o", str(sentinel)),
+            ("rotate", str(d / "nope.pdf"), "-o", str(sentinel)),
+            ("metadata", str(d / "nope.pdf"), "--title", "T", "-o", str(sentinel)),
+        ):
+            proc = run(*cmd_args, expect_fail=True)
+            assert "file not found" in proc.stderr, proc.stderr
+            assert "already exists" not in proc.stderr, proc.stderr
+            assert "Traceback" not in proc.stderr, proc.stderr
+        assert sentinel.read_bytes() == merged.read_bytes()  # output untouched
+        print("PASS missing input + existing output: 'file not found' for merge/split/rotate/metadata, output untouched")
+        passed += 1
+
+        # 37. watermark on an empty PDF fails cleanly, like rotate does
+        proc = run("watermark", str(empty), "--text", "X",
+                   "-o", str(d / "w-empty.pdf"), expect_fail=True)
+        assert "nothing to watermark" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "w-empty.pdf").exists()
+        print("PASS watermark empty PDF: clean 'nothing to watermark' error, no file written")
+        passed += 1
+
+    print(f"\n{passed}/37 tests passed")
     return 0
 
 
