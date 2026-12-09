@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""pdf-toolkit: a small offline CLI to merge, split, rotate, extract text
-from, and set metadata on PDFs.
+"""pdf-toolkit: a small offline CLI to merge, split, rotate, watermark,
+compress, extract text from, and set metadata on PDFs.
 
 Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
     pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
     pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
     pdf_toolkit.py watermark input.pdf --text DRAFT -o marked.pdf
+    pdf_toolkit.py compress input.pdf -o smaller.pdf
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
     pdf_toolkit.py extract-text input.pdf --per-page [--out-dir pages/]
     pdf_toolkit.py info input.pdf
@@ -40,7 +41,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 
 class ToolkitError(Exception):
@@ -181,8 +182,12 @@ def cmd_split(args: argparse.Namespace) -> int:
     # Load the input before the output check (see cmd_merge): a missing
     # input must report "file not found", not "output already exists".
     reader = load_reader(args.input)
-    check_output(args.output, args.force, [args.input])
+    # Validate --pages BEFORE the output check: an out-of-range page is
+    # the real problem, and must not be hidden behind "output already
+    # exists" when the output happens to exist too (same class of bug
+    # as the missing-input ordering fixed in cmd_merge).
     indices = parse_page_spec(args.pages, len(reader.pages))
+    check_output(args.output, args.force, [args.input])
     writer = PdfWriter()
     for idx in indices:
         writer.add_page(reader.pages[idx])
@@ -198,15 +203,16 @@ def cmd_rotate(args: argparse.Namespace) -> int:
     # Load the input before the output check (see cmd_merge): a missing
     # input must report "file not found", not "output already exists".
     reader = load_reader(args.input)
-    check_output(args.output, args.force, [args.input])
     if len(reader.pages) == 0:
         # Merge refuses an empty PDF ("nothing to merge"); rotating one
         # used to silently write a 0-page PDF and exit 0 instead.
         raise ToolkitError("nothing to rotate: input is an empty PDF")
     if args.pages:
+        # Validate --pages BEFORE the output check (see cmd_split).
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
         indices = list(range(len(reader.pages)))
+    check_output(args.output, args.force, [args.input])
     writer = PdfWriter()
     rotate_set = set(indices)
     for i, page in enumerate(reader.pages):
@@ -366,32 +372,104 @@ def cmd_watermark(args: argparse.Namespace) -> int:
     reader = load_reader(args.input)
     if len(reader.pages) == 0:
         raise ToolkitError("nothing to watermark: input is an empty PDF")
-    check_output(args.output, args.force, [args.input])
     if args.pages:
+        # Validate --pages BEFORE the output check (see cmd_split).
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
         indices = list(range(len(reader.pages)))
+    check_output(args.output, args.force, [args.input])
     mark = set(indices)
     # One overlay per distinct page size: pages in a document usually
     # share a size, so this avoids re-rendering the same overlay.
     overlays: dict[tuple[float, float], object] = {}
     writer = PdfWriter()
     for i, page in enumerate(reader.pages):
-        # Attach to the writer BEFORE merging: pypdf >= 7 refuses
-        # merge_page/replace_contents on a page with no writer.
-        writer.add_page(page)
-        if i in mark:
-            size = (float(page.mediabox.width), float(page.mediabox.height))
-            if size not in overlays:
-                overlays[size] = build_watermark_page(
-                    size[0], size[1], args.text, args.opacity,
-                    args.angle, args.font_size, color,
-                )
-            writer.pages[i].merge_page(overlays[size])  # type: ignore[arg-type]
+        try:
+            # Attach to the writer BEFORE merging: pypdf >= 7 refuses
+            # merge_page/replace_contents on a page with no writer.
+            writer.add_page(page)
+            if i in mark:
+                # A page without a /MediaBox raises ValueError out of
+                # page.mediabox (pypdf: "Expected an array of four values
+                # for /MediaBox, got NullObject"); report it as one clean
+                # error naming the page, not a traceback.
+                size = (float(page.mediabox.width), float(page.mediabox.height))
+                if size not in overlays:
+                    overlays[size] = build_watermark_page(
+                        size[0], size[1], args.text, args.opacity,
+                        args.angle, args.font_size, color,
+                    )
+                writer.pages[i].merge_page(overlays[size])  # type: ignore[arg-type]
+        except ToolkitError:
+            raise
+        except Exception as exc:
+            raise ToolkitError(
+                f"cannot watermark page {i + 1} of {args.input}: {exc}"
+            ) from exc
     write_pdf(writer, args.output)
     print(
         f"watermarked {len(indices)} page(s) with {args.text!r} "
         f"-> {args.output}"
+    )
+    return 0
+
+
+def cmd_compress(args: argparse.Namespace) -> int:
+    """Rewrite a PDF through a fresh writer to shrink it, and report the
+    size change.
+
+    pypdf's writer only writes objects reachable from the pages (and
+    metadata) it is given, so objects nothing references — leftovers
+    from earlier edits, unused resources — are dropped, and content
+    streams are written back compressed. Document metadata is carried
+    over unchanged. With --remove-images, embedded images are dropped
+    too: the biggest saving for image-heavy files, at the cost of the
+    images themselves. Page count and text are preserved either way.
+
+    An already-optimized file may shrink by nothing (or, rarely, grow
+    by a few bytes of writer overhead); the size report says so either
+    way instead of pretending a saving happened.
+    """
+    # Load the input before the output check (see cmd_merge): a missing
+    # input must report "file not found", not "output already exists".
+    reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        raise ToolkitError("nothing to compress: input is an empty PDF")
+    check_output(args.output, args.force, [args.input])
+    try:
+        in_size = args.input.stat().st_size
+    except OSError as exc:
+        raise ToolkitError(f"cannot stat {args.input}: {exc}") from exc
+    writer = PdfWriter()
+    try:
+        for page in reader.pages:
+            writer.add_page(page)
+        if args.remove_images:
+            writer.remove_images()
+        meta = read_raw_metadata(reader)
+        if meta:
+            writer.add_metadata(meta)
+    except Exception as exc:
+        # A malformed page (e.g. a stream that cannot be read) must fail
+        # with one clean error line, never a traceback from writer internals.
+        raise ToolkitError(
+            f"cannot compress {args.input}: {exc}"
+        ) from exc
+    write_pdf(writer, args.output)
+    try:
+        out_size = args.output.stat().st_size
+    except OSError as exc:
+        raise ToolkitError(f"cannot stat {args.output}: {exc}") from exc
+    saved = in_size - out_size
+    pct = (saved / in_size * 100) if in_size else 0.0
+    if saved >= 0:
+        change = f"saved {saved} byte(s) ({pct:.1f}%)"
+    else:
+        change = f"grew by {-saved} byte(s) ({-pct:.1f}%)"
+    removed = " (images removed)" if args.remove_images else ""
+    print(
+        f"compressed {args.input} ({in_size} byte(s)) -> {args.output} "
+        f"({out_size} byte(s)): {change}{removed}"
     )
     return 0
 
@@ -447,6 +525,35 @@ def cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
+def read_raw_metadata(reader: PdfReader) -> dict[str, str]:
+    """Read the /Info dictionary as raw strings, for carrying metadata over
+    to a rewritten file (cmd_metadata, cmd_compress).
+
+    Reads the raw /Info values, not the parsed properties: the parsed
+    creation_date is a datetime, and passing that through add_metadata
+    would store str(datetime) — not a valid PDF date. The raw strings
+    are valid as-is. A malformed /Info dictionary yields an empty dict.
+    """
+    info: dict[str, str] = {}
+    try:
+        meta = reader.metadata
+    except Exception:  # noqa: BLE001 - malformed /Info: start from empty
+        return info
+    if meta is None:
+        return info
+    for key in (
+        "/Title", "/Author", "/Creator", "/Producer",
+        "/Subject", "/Keywords", "/CreationDate", "/ModDate",
+    ):
+        try:
+            value = meta.get(key)
+        except Exception:  # noqa: BLE001 - one bad entry: skip it
+            continue
+        if value is not None:
+            info[key] = str(value)
+    return info
+
+
 def cmd_metadata(args: argparse.Namespace) -> int:
     """Set document metadata fields (title, author, ...) on a copy of a PDF.
 
@@ -480,25 +587,7 @@ def cmd_metadata(args: argparse.Namespace) -> int:
         writer.add_page(page)
     info: dict[str, str] = {}
     if not args.clear:
-        try:
-            meta = reader.metadata
-        except Exception:  # noqa: BLE001 - malformed /Info: start from empty
-            meta = None
-        if meta is not None:
-            # Read the raw /Info values, not the parsed properties: the
-            # parsed creation_date is a datetime, and passing that through
-            # add_metadata would store str(datetime) — not a valid PDF
-            # date. The raw strings are valid as-is.
-            for key in (
-                "/Title", "/Author", "/Creator", "/Producer",
-                "/Subject", "/Keywords", "/CreationDate", "/ModDate",
-            ):
-                try:
-                    value = meta.get(key)
-                except Exception:  # noqa: BLE001 - one bad entry: skip it
-                    continue
-                if value is not None:
-                    info[key] = str(value)
+        info = read_raw_metadata(reader)
     for key, value in given.items():
         if value == "":
             info.pop(key, None)
@@ -524,7 +613,7 @@ def cmd_metadata(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, rotate, watermark, extract text from, inspect, and set metadata on PDF files (offline).",
+        description="Merge, split, rotate, watermark, compress, extract text from, inspect, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -603,6 +692,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_info = sub.add_parser("info", help="show page count and metadata for a PDF")
     p_info.add_argument("input", type=Path, help="input PDF file")
     p_info.set_defaults(func=cmd_info)
+
+    p_compress = sub.add_parser(
+        "compress", help="shrink a PDF by dropping dead objects and "
+                         "re-compressing streams")
+    p_compress.add_argument("input", type=Path, help="input PDF file")
+    p_compress.add_argument(
+        "--remove-images", action="store_true",
+        help="also drop all embedded images (biggest saving for "
+             "image-heavy files, at the cost of the images themselves)")
+    p_compress.add_argument("-o", "--output", required=True, type=Path,
+                            help="output PDF file")
+    p_compress.add_argument("--force", action="store_true",
+                            help="overwrite the output file if it exists")
+    p_compress.set_defaults(func=cmd_compress)
 
     p_meta = sub.add_parser(
         "metadata", help="set or clear document metadata (title, author, ...)")

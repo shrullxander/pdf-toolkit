@@ -9,9 +9,11 @@ the CLI as a subprocess and checks the results. Run from the repo root:
 
 from __future__ import annotations
 
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -33,6 +35,24 @@ def make_pdf(path: Path, page_texts: list[str]) -> None:
         c.drawString(72, 720, text)
         c.showPage()
     c.save()
+
+
+def make_png(path: Path, width: int = 64, height: int = 64) -> None:
+    """Write a small solid-red RGB PNG, hand-built with zlib (no PIL)."""
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * width for _ in range(height))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return (
+            struct.pack(">I", len(data)) + body
+            + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    png = b"\x89PNG\r\n\x1a\n"
+    png += chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+    png += chunk(b"IDAT", zlib.compress(raw))
+    png += chunk(b"IEND", b"")
+    path.write_bytes(png)
 
 
 def run(*args: str, expect_fail: bool = False,
@@ -554,7 +574,145 @@ def main() -> int:
         print("PASS watermark empty PDF: clean 'nothing to watermark' error, no file written")
         passed += 1
 
-    print(f"\n{passed}/37 tests passed")
+        # 38. compress: an uncompressed PDF (pageCompression=0) shrinks;
+        # pages, text, and metadata survive; the size report is printed
+        raw_pdf = d / "raw.pdf"
+        c = canvas.Canvas(str(raw_pdf), pagesize=letter, pageCompression=0)
+        c.setTitle("Raw Report")
+        c.setAuthor("Simple")
+        for i in range(3):
+            c.drawString(72, 720, "Hello world " * 40 + f"page {i}")
+            c.showPage()
+        c.save()
+        in_size = raw_pdf.stat().st_size
+        small = d / "small.pdf"
+        proc = run("compress", str(raw_pdf), "-o", str(small))
+        out_size = small.stat().st_size
+        assert out_size < in_size, f"no shrink: {in_size} -> {out_size}"
+        assert page_count(small) == 3
+        assert "Hello world" in page_text(small, 0)
+        assert "page 2" in page_text(small, 2)
+        m = PdfReader(str(small)).metadata
+        assert m.title == "Raw Report", m.title
+        assert m.author == "Simple", m.author
+        assert "saved" in proc.stdout and "byte(s)" in proc.stdout, proc.stdout
+        assert f"({in_size} byte(s))" in proc.stdout, proc.stdout
+        assert f"({out_size} byte(s))" in proc.stdout, proc.stdout
+        print(f"PASS compress: uncompressed {in_size} -> {out_size} bytes, pages/text/metadata preserved, size report printed")
+        passed += 1
+
+        # 39. compress drops objects nothing references (dead-object
+        # pruning): a 10 KB unused object disappears on rewrite
+        from pypdf.generic import DictionaryObject, NameObject, TextStringObject
+        dead_pdf = d / "dead.pdf"
+        w = PdfWriter()
+        w.add_blank_page(612, 792)
+        dead = DictionaryObject()
+        dead.update({NameObject("/Type"): NameObject("/Dead"),
+                     NameObject("/Data"): TextStringObject("x" * 10000)})
+        w._add_object(dead)  # test-only scaffolding: unreferenced object
+        with dead_pdf.open("wb") as fh:
+            w.write(fh)
+        assert dead_pdf.stat().st_size > 10000
+        dead_small = d / "dead-small.pdf"
+        proc = run("compress", str(dead_pdf), "-o", str(dead_small))
+        assert dead_small.stat().st_size < dead_pdf.stat().st_size // 2, (
+            f"dead object not dropped: {dead_pdf.stat().st_size} -> "
+            f"{dead_small.stat().st_size}"
+        )
+        assert page_count(dead_small) == 1
+        assert "saved" in proc.stdout, proc.stdout
+        print(f"PASS compress: dead 10 KB object dropped ({dead_pdf.stat().st_size} -> {dead_small.stat().st_size} bytes)")
+        passed += 1
+
+        # 40. compress --remove-images drops embedded images (and only
+        # then); plain compress keeps them; text survives either way
+        png = d / "red.png"
+        make_png(png)
+        img_pdf = d / "img.pdf"
+        c = canvas.Canvas(str(img_pdf), pagesize=letter)
+        c.drawString(72, 720, "Image page one")
+        c.drawImage(str(png), 72, 400, width=200, height=200)
+        c.showPage()
+        c.drawString(72, 720, "Image page two")
+        c.showPage()
+        c.save()
+        assert len(PdfReader(str(img_pdf)).pages[0].images) == 1
+        kept = d / "img-kept.pdf"
+        run("compress", str(img_pdf), "-o", str(kept))
+        assert len(PdfReader(str(kept)).pages[0].images) == 1
+        assert "Image page one" in page_text(kept, 0)
+        stripped = d / "img-stripped.pdf"
+        proc = run("compress", str(img_pdf), "--remove-images",
+                   "-o", str(stripped))
+        assert len(PdfReader(str(stripped)).pages[0].images) == 0
+        assert "Image page one" in page_text(stripped, 0)
+        assert "Image page two" in page_text(stripped, 1)
+        assert page_count(stripped) == 2
+        assert stripped.stat().st_size < kept.stat().st_size
+        assert "images removed" in proc.stdout, proc.stdout
+        print("PASS compress --remove-images: images dropped (text kept, file smaller); plain compress keeps images")
+        passed += 1
+
+        # 41. compress refuses an empty PDF and the overwrite guard applies
+        proc = run("compress", str(empty), "-o", str(d / "c-empty.pdf"),
+                   expect_fail=True)
+        assert "nothing to compress" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "c-empty.pdf").exists()
+        proc = run("compress", str(a), "-o", str(small), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        run("compress", str(a), "-o", str(small), "--force")
+        assert page_count(small) == 2
+        proc = run("compress", str(a), "-o", str(a), expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        print("PASS compress empty PDF refused; overwrite guard + output==input refusal apply")
+        passed += 1
+
+        # 42. REGRESSION: watermarking a PDF whose page has no /MediaBox
+        # must fail with one clean error line, not a traceback (was:
+        # ValueError "Expected an array of four values for /MediaBox"
+        # escaped from pypdf's _get_rectangle out of cmd_watermark)
+        import re as _re2
+        raw_b2 = b.read_bytes()
+        mm2 = _re2.search(rb"/MediaBox \[[^\]]*\]", raw_b2)
+        assert mm2, "no /MediaBox found in sample PDF"
+        no_mbox = d / "no-mediabox.pdf"
+        no_mbox.write_bytes(raw_b2[:mm2.start()] + raw_b2[mm2.end():])
+        proc = run("watermark", str(no_mbox), "--text", "X",
+                   "-o", str(d / "w-nombox.pdf"), expect_fail=True)
+        assert "cannot watermark page 1" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr, proc.stderr
+        assert "ValueError" not in proc.stderr, proc.stderr
+        assert not (d / "w-nombox.pdf").exists()
+        # ... but watermarking only an unaffected page still works
+        run("watermark", str(no_mbox), "--text", "X", "--pages", "2",
+            "-o", str(d / "w-nombox2.pdf"))
+        assert "X" in page_text(d / "w-nombox2.pdf", 1)
+        print("PASS watermark page without /MediaBox: clean 'cannot watermark page 1' error, no traceback, no file written")
+        passed += 1
+
+        # 43. REGRESSION: out-of-range --pages + an existing output must
+        # report the page error, not "output already exists" (was: the
+        # output check ran before page validation in split/rotate/
+        # watermark, so the real problem hid — same class as test 36)
+        existing2 = d / "existing2.pdf"
+        existing2.write_bytes(merged.read_bytes())
+        for cmd_args in (
+            ("split", str(b), "--pages", "9", "-o", str(existing2)),
+            ("rotate", str(b), "--pages", "9", "-o", str(existing2)),
+            ("watermark", str(b), "--text", "X", "--pages", "9",
+             "-o", str(existing2)),
+        ):
+            proc = run(*cmd_args, expect_fail=True)
+            assert "out of range" in proc.stderr, proc.stderr
+            assert "already exists" not in proc.stderr, proc.stderr
+            assert "Traceback" not in proc.stderr, proc.stderr
+        assert existing2.read_bytes() == merged.read_bytes()  # untouched
+        print("PASS out-of-range --pages + existing output: 'out of range' for split/rotate/watermark, output untouched")
+        passed += 1
+
+    print(f"\n{passed}/43 tests passed")
     return 0
 
 

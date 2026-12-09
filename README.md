@@ -1,7 +1,7 @@
 # pdf-toolkit
 
 A small offline command-line tool to merge PDFs, split out a page range,
-rotate pages, overlay a watermark, and extract text. One file, two
+rotate pages, overlay a watermark, shrink a PDF, and extract text. One file, two
 dependencies ([pypdf](https://pypdf.readthedocs.io/) and
 [reportlab](https://www.reportlab.com/) — reportlab is only needed for the
 watermark command).
@@ -41,6 +41,14 @@ python pdf_toolkit.py watermark input.pdf --text DRAFT -o marked.pdf
 # Watermark only page 2, red, half opaque, 30 degrees, larger text
 python pdf_toolkit.py watermark input.pdf --text CONFIDENTIAL --pages 2 \
     --opacity 0.5 --angle 30 --color FF0000 --font-size 72 -o marked.pdf
+
+# Shrink a PDF: rewrites it dropping objects nothing references and
+# re-compressing streams, and reports the size change
+python pdf_toolkit.py compress input.pdf -o smaller.pdf
+
+# Same, but also drop all embedded images (biggest saving for
+# image-heavy files, at the cost of the images themselves)
+python pdf_toolkit.py compress input.pdf --remove-images -o smaller.pdf
 
 # Rotate only pages 1 and 3 by 180 degrees (comma list, same syntax)
 python pdf_toolkit.py rotate input.pdf --angle 180 --pages 1,3 -o rotated.pdf
@@ -102,10 +110,13 @@ dependency, not needed to run the tool) and checks merge page counts, split
 page ranges, comma-list page selections (`1,3-5,8`), extracted text content
 (including `--per-page` mode), rotation, the `watermark` command (all pages,
 `--pages` selection, `--opacity`/`--angle`/`--color`/`--font-size` options,
-bad-option rejection, empty-PDF handling), the `info` command (page count,
-size, title/author when present), the `metadata` command (set, clear one
-field, strip all), and out-of-range / corrupt-input / empty-PDF / missing-
-input-with-existing-output error handling.
+bad-option rejection, empty-PDF handling, and a page without a `/MediaBox`),
+the `compress` command (uncompressed streams shrink, dead objects are
+dropped, `--remove-images` drops images but keeps text, size report),
+the `info` command (page count, size, title/author when present), the
+`metadata` command (set, clear one field, strip all), and out-of-range /
+corrupt-input / empty-PDF / missing-input-with-existing-output error handling
+(including out-of-range `--pages` combined with an existing output).
 
 ## Honest limits
 
@@ -126,9 +137,15 @@ input-with-existing-output error handling.
   (and removable by another PDF tool) — it is a visible mark, not a burn-in.
   It needs reportlab installed; every other command runs on pypdf alone.
 - **No editing beyond rotation.** It does not reorder (beyond a split selection),
-  compress, redact, annotate, or fill forms. It does not preserve
+  redact, annotate, or fill forms. It does not preserve
   interactive form fields, JavaScript, or attachments when merging/splitting/rotating
   — page content is what survives.
+- **Compress only does what a pypdf rewrite does.** It drops objects nothing
+  references and re-compresses streams; it does not downsample or re-encode
+  images — `--remove-images` drops them entirely instead. A file that is
+  already optimized may shrink by nothing (or, rarely, grow by a few bytes
+  of writer overhead); the size report tells you either way. Metadata is
+  carried over unchanged.
 - **No page content changes.** Merge and split copy pages as-is; fonts and
   images are carried over, but the tool does not re-render anything.
 - **Large files** are held in memory by pypdf, so very large PDFs may use a
