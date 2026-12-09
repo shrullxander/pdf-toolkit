@@ -1,7 +1,8 @@
 # pdf-toolkit
 
 A small offline command-line tool to merge PDFs, split out a page range,
-rotate pages, overlay a watermark, shrink a PDF, and extract text. One file, two
+rotate pages, overlay a watermark, shrink a PDF, extract text, and encrypt a
+PDF with a password. One file, two
 dependencies ([pypdf](https://pypdf.readthedocs.io/) and
 [reportlab](https://www.reportlab.com/) — reportlab is only needed for the
 watermark command).
@@ -73,6 +74,12 @@ python pdf_toolkit.py metadata input.pdf --clear --title "Quarterly Report" -o c
 # only fields that are actually present are printed
 python pdf_toolkit.py info input.pdf
 
+# Encrypt a PDF with a password (128-bit; pages and metadata are
+# carried over unchanged). --owner-password is optional and defaults
+# to the user password.
+python pdf_toolkit.py encrypt input.pdf --password secret -o locked.pdf
+python pdf_toolkit.py encrypt input.pdf --password secret --owner-password boss -o locked.pdf
+
 # Extract text to one file per page: input-page-1.txt, input-page-2.txt, ...
 # (into the current directory, or --out-dir pages/ to choose a directory)
 python pdf_toolkit.py extract-text input.pdf --per-page
@@ -114,7 +121,10 @@ bad-option rejection, empty-PDF handling, and a page without a `/MediaBox`),
 the `compress` command (uncompressed streams shrink, dead objects are
 dropped, `--remove-images` drops images but keeps text, size report),
 the `info` command (page count, size, title/author when present), the
-`metadata` command (set, clear one field, strip all), and out-of-range /
+`metadata` command (set, clear one field, strip all, empty-PDF refusal),
+the `encrypt` command (user/owner passwords, wrong password rejected,
+metadata preserved, empty password / empty PDF / encrypted input refused),
+and out-of-range /
 corrupt-input / empty-PDF / missing-input-with-existing-output error handling
 (including out-of-range `--pages` combined with an existing output).
 
@@ -124,8 +134,12 @@ corrupt-input / empty-PDF / missing-input-with-existing-output error handling
   contain no text layer, so `extract-text` returns nothing for them — this
   tool has no OCR. Some PDFs also store text in odd orders or with missing
   spaces, and extraction will reflect that.
-- **No encrypted PDFs.** Password-protected files are rejected with a clean
-  error; there is no password option.
+- **Encrypted inputs are rejected.** Password-protected files cannot be
+  read by any command (there is no password option for opening one);
+  `encrypt` creates a password-protected copy of an unencrypted PDF
+  instead (128-bit, user password to open, optional owner password for
+  full permissions). Decrypt an encrypted file elsewhere first, then
+  work on the result.
 - **Metadata is limited to the /Info dictionary.** `metadata` sets title,
   author, subject, keywords, and creator, and preserves the other fields
   (producer, creation/modification dates) unless `--clear` is used. Other

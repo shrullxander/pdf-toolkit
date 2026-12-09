@@ -712,7 +712,71 @@ def main() -> int:
         print("PASS out-of-range --pages + existing output: 'out of range' for split/rotate/watermark, output untouched")
         passed += 1
 
-    print(f"\n{passed}/43 tests passed")
+        # 44. encrypt: output is encrypted, opens with the user
+        # password (content and page count preserved), and a wrong
+        # password does not open it
+        enc = d / "enc.pdf"
+        run("encrypt", str(a), "--password", "secret", "-o", str(enc))
+        locked = PdfReader(str(enc))
+        assert locked.is_encrypted, "encrypted output is not encrypted"
+        assert locked.decrypt("wrong") == 0, "wrong password opened the PDF"
+        assert locked.decrypt("secret") != 0, "user password did not open it"
+        assert len(locked.pages) == 2, f"page count: {len(locked.pages)}"
+        assert "Alpha page one" in (locked.pages[0].extract_text() or "")
+        print("PASS encrypt: 128-bit encrypted, user password opens it, wrong password does not, content preserved")
+        passed += 1
+
+        # 45. encrypt --owner-password: the owner password opens it
+        # too (as owner), and metadata carries over
+        titled = d / "titled.pdf"
+        run("metadata", str(a), "--title", "Secret Doc",
+            "-o", str(titled))
+        enc2 = d / "enc2.pdf"
+        run("encrypt", str(titled), "--password", "user-pw",
+            "--owner-password", "owner-pw", "-o", str(enc2))
+        locked2 = PdfReader(str(enc2))
+        assert locked2.is_encrypted
+        from pypdf import PasswordType
+        assert locked2.decrypt("owner-pw") == PasswordType.OWNER_PASSWORD
+        assert locked2.metadata is not None
+        assert locked2.metadata.title == "Secret Doc", locked2.metadata
+        locked3 = PdfReader(str(enc2))
+        assert locked3.decrypt("user-pw") == PasswordType.USER_PASSWORD
+        assert len(locked3.pages) == 2
+        print("PASS encrypt --owner-password: owner password opens as owner, user password as user, metadata preserved")
+        passed += 1
+
+        # 46. encrypt validation: an empty password, an empty PDF, and
+        # an already-encrypted input are all refused cleanly, and no
+        # output file is left behind
+        proc = run("encrypt", str(a), "--password", "",
+                   "-o", str(d / "enc-empty-pw.pdf"), expect_fail=True)
+        assert "must not be empty" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "enc-empty-pw.pdf").exists()
+        proc = run("encrypt", str(empty), "--password", "secret",
+                   "-o", str(d / "enc-empty.pdf"), expect_fail=True)
+        assert "nothing to encrypt" in proc.stderr, proc.stderr
+        assert not (d / "enc-empty.pdf").exists()
+        proc = run("encrypt", str(enc), "--password", "other",
+                   "-o", str(d / "enc-enc.pdf"), expect_fail=True)
+        assert "is encrypted" in proc.stderr, proc.stderr
+        assert not (d / "enc-enc.pdf").exists()
+        print("PASS encrypt validation: empty password, empty PDF, and encrypted input refused, no output written")
+        passed += 1
+
+        # 47. REGRESSION: metadata on an empty PDF must fail cleanly,
+        # like merge/rotate/compress/watermark do (was: it silently
+        # wrote a 0-page PDF and exited 0)
+        proc = run("metadata", str(empty), "--title", "X",
+                   "-o", str(d / "meta-empty.pdf"), expect_fail=True)
+        assert "nothing to set metadata on" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "meta-empty.pdf").exists()
+        print("PASS metadata empty PDF refused; no 0-page output written")
+        passed += 1
+
+    print(f"\n{passed}/47 tests passed")
     return 0
 
 

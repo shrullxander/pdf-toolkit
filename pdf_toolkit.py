@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """pdf-toolkit: a small offline CLI to merge, split, rotate, watermark,
-compress, extract text from, and set metadata on PDFs.
+compress, extract text from, encrypt, and set metadata on PDFs.
 
 Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
@@ -10,6 +10,7 @@ Usage:
     pdf_toolkit.py compress input.pdf -o smaller.pdf
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
     pdf_toolkit.py extract-text input.pdf --per-page [--out-dir pages/]
+    pdf_toolkit.py encrypt input.pdf --password secret -o locked.pdf
     pdf_toolkit.py info input.pdf
     pdf_toolkit.py metadata input.pdf [--title T] [--author A] [--clear] -o out.pdf
 
@@ -41,7 +42,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.7.0"
+__version__ = "1.8.0"
 
 
 class ToolkitError(Exception):
@@ -581,6 +582,12 @@ def cmd_metadata(args: argparse.Namespace) -> int:
     # Load the input before the output check (see cmd_merge): a missing
     # input must report "file not found", not "output already exists".
     reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        # Merge/rotate/compress/watermark all refuse an empty PDF;
+        # metadata used to silently write a 0-page PDF and exit 0.
+        raise ToolkitError(
+            "nothing to set metadata on: input is an empty PDF"
+        )
     check_output(args.output, args.force, [args.input])
     writer = PdfWriter()
     for page in reader.pages:
@@ -610,13 +617,70 @@ def cmd_metadata(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_encrypt(args: argparse.Namespace) -> int:
+    """Encrypt a PDF with a user password (and optional owner password).
+
+    Pages and metadata are carried over unchanged; only the encryption
+    is new. The output is a standard 128-bit encrypted PDF: anyone
+    with the user password can open it, the owner password unlocks
+    full permissions (with no --owner-password it defaults to the
+    user password). An empty user password is refused — it would
+    encrypt the file yet let anyone open it. An encrypted input is
+    refused by load_reader, like everywhere else in this tool:
+    decrypt it elsewhere first, then encrypt the result.
+    """
+    if not args.password:
+        raise ToolkitError("--password must not be empty")
+    # Load the input before the output check (see cmd_merge): a missing
+    # input must report "file not found", not "output already exists".
+    reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        raise ToolkitError("nothing to encrypt: input is an empty PDF")
+    check_output(args.output, args.force, [args.input])
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+    meta = read_raw_metadata(reader)
+    if meta:
+        writer.add_metadata(meta)
+    try:
+        writer.encrypt(
+            user_password=args.password,
+            owner_password=args.owner_password,
+        )
+    except Exception as exc:
+        # writer.encrypt can raise on an exotic input (e.g. an
+        # unsupported encryption handler); report it cleanly.
+        raise ToolkitError(f"cannot encrypt {args.input}: {exc}") from exc
+    write_pdf(writer, args.output)
+    print(
+        f"encrypted {args.input} ({len(reader.pages)} page(s)) "
+        f"-> {args.output}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, rotate, watermark, compress, extract text from, inspect, and set metadata on PDF files (offline).",
+        description="Merge, split, rotate, watermark, compress, extract text from, encrypt, inspect, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
+
+    p_enc = sub.add_parser(
+        "encrypt", help="encrypt a PDF with a password")
+    p_enc.add_argument("input", type=Path, help="input PDF file")
+    p_enc.add_argument("--password", required=True,
+                       help="user password: anyone with it can open the PDF")
+    p_enc.add_argument("--owner-password", default=None,
+                       help="owner password (default: same as --password); "
+                            "unlocks full permissions")
+    p_enc.add_argument("-o", "--output", required=True, type=Path,
+                       help="output PDF file")
+    p_enc.add_argument("--force", action="store_true",
+                       help="overwrite the output file if it exists")
+    p_enc.set_defaults(func=cmd_encrypt)
 
     p_merge = sub.add_parser("merge", help="merge multiple PDFs into one")
     p_merge.add_argument("inputs", nargs="+", type=Path, help="input PDF files")
