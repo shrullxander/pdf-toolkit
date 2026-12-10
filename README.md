@@ -1,8 +1,8 @@
 # pdf-toolkit
 
 A small offline command-line tool to merge PDFs, split out a page range,
-rotate pages, overlay a watermark, shrink a PDF, extract text, and encrypt a
-PDF with a password. One file, two
+rotate pages, overlay a watermark, shrink a PDF, extract text, and encrypt
+or decrypt a PDF with a password. One file, two
 dependencies ([pypdf](https://pypdf.readthedocs.io/) and
 [reportlab](https://www.reportlab.com/) — reportlab is only needed for the
 watermark command).
@@ -80,6 +80,12 @@ python pdf_toolkit.py info input.pdf
 python pdf_toolkit.py encrypt input.pdf --password secret -o locked.pdf
 python pdf_toolkit.py encrypt input.pdf --password secret --owner-password boss -o locked.pdf
 
+# Remove password protection again: pages and metadata are carried
+# over unchanged, only the encryption is dropped. A wrong password is
+# refused, and a file that is not encrypted at all is refused too
+# (rather than silently copied unchanged).
+python pdf_toolkit.py decrypt locked.pdf --password secret -o plain.pdf
+
 # Extract text to one file per page: input-page-1.txt, input-page-2.txt, ...
 # (into the current directory, or --out-dir pages/ to choose a directory)
 python pdf_toolkit.py extract-text input.pdf --per-page
@@ -124,7 +130,9 @@ the `info` command (page count, size, title/author when present), the
 `metadata` command (set, clear one field, strip all, empty-PDF refusal),
 the `encrypt` command (user/owner passwords, wrong password rejected,
 metadata preserved, empty password / empty PDF / encrypted input refused),
-and out-of-range /
+the `decrypt` command (round-trip through `encrypt`, wrong password and
+not-encrypted inputs refused, metadata preserved, empty-PDF refusal,
+overwrite guard), and out-of-range /
 corrupt-input / empty-PDF / missing-input-with-existing-output error handling
 (including out-of-range `--pages` combined with an existing output).
 
@@ -135,11 +143,12 @@ corrupt-input / empty-PDF / missing-input-with-existing-output error handling
   tool has no OCR. Some PDFs also store text in odd orders or with missing
   spaces, and extraction will reflect that.
 - **Encrypted inputs are rejected.** Password-protected files cannot be
-  read by any command (there is no password option for opening one);
-  `encrypt` creates a password-protected copy of an unencrypted PDF
-  instead (128-bit, user password to open, optional owner password for
-  full permissions). Decrypt an encrypted file elsewhere first, then
-  work on the result.
+  read by any command except `decrypt` (there is no password option for
+  opening one elsewhere); `encrypt` creates a password-protected copy of
+  an unencrypted PDF instead (128-bit, user password to open, optional
+  owner password for full permissions), and `decrypt` removes the
+  protection again with the right password. Decrypt an encrypted file
+  first, then work on the result.
 - **Metadata is limited to the /Info dictionary.** `metadata` sets title,
   author, subject, keywords, and creator, and preserves the other fields
   (producer, creation/modification dates) unless `--clear` is used. Other

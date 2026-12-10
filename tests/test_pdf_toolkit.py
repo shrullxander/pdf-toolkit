@@ -776,7 +776,110 @@ def main() -> int:
         print("PASS metadata empty PDF refused; no 0-page output written")
         passed += 1
 
-    print(f"\n{passed}/47 tests passed")
+        # 48. decrypt: round-trip through the tool's own encrypt —
+        # output opens without a password, pages/text preserved, and
+        # the output is no longer encrypted
+        plain = d / "plain.pdf"
+        run("decrypt", str(enc), "--password", "secret", "-o", str(plain))
+        unlocked = PdfReader(str(plain))
+        assert not unlocked.is_encrypted, "decrypted output is still encrypted"
+        assert len(unlocked.pages) == 2
+        assert "Alpha page one" in (unlocked.pages[0].extract_text() or "")
+        assert "Alpha page two" in (unlocked.pages[1].extract_text() or "")
+        # decrypting with the owner password works too
+        plain2 = d / "plain2.pdf"
+        run("decrypt", str(enc2), "--password", "owner-pw", "-o", str(plain2))
+        assert not PdfReader(str(plain2)).is_encrypted
+        assert len(PdfReader(str(plain2)).pages) == 2
+        print("PASS decrypt: encrypt->decrypt round-trip, output unencrypted, pages/text preserved (user + owner password)")
+        passed += 1
+
+        # 49. decrypt: wrong password and empty password refused cleanly;
+        # no output file left behind
+        proc = run("decrypt", str(enc), "--password", "wrong",
+                   "-o", str(d / "wrongpw.pdf"), expect_fail=True)
+        assert "wrong password" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "wrongpw.pdf").exists()
+        proc = run("decrypt", str(enc), "--password", "",
+                   "-o", str(d / "emptypw.pdf"), expect_fail=True)
+        assert "must not be empty" in proc.stderr, proc.stderr
+        assert not (d / "emptypw.pdf").exists()
+        print("PASS decrypt wrong/empty password refused cleanly, no file written")
+        passed += 1
+
+        # 50. decrypt: a file that is NOT encrypted is refused, not
+        # silently copied unchanged; missing input reports "file not found"
+        proc = run("decrypt", str(a), "--password", "secret",
+                   "-o", str(d / "copy.pdf"), expect_fail=True)
+        assert "not encrypted" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "copy.pdf").exists()
+        proc = run("decrypt", str(d / "nope.pdf"), "--password", "secret",
+                   "-o", str(d / "x.pdf"), expect_fail=True)
+        assert "file not found" in proc.stderr, proc.stderr
+        assert not (d / "x.pdf").exists()
+        print("PASS decrypt not-encrypted input refused (no silent copy); missing input reports 'file not found'")
+        passed += 1
+
+        # 51. decrypt: metadata and page count preserved; overwrite guard
+        # applies (refuses without --force, works with it); output==input
+        # refused even with --force
+        locked_titled = d / "locked-titled.pdf"
+        run("encrypt", str(titled), "--password", "pw",
+            "-o", str(locked_titled))
+        detitled = d / "detitled.pdf"
+        run("decrypt", str(locked_titled), "--password", "pw",
+            "-o", str(detitled))
+        m = PdfReader(str(detitled)).metadata
+        assert m.title == "Secret Doc", m.title
+        assert page_count(detitled) == 2
+        proc = run("decrypt", str(locked_titled), "--password", "pw",
+                   "-o", str(detitled), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        run("decrypt", str(locked_titled), "--password", "pw",
+            "-o", str(detitled), "--force")
+        assert page_count(detitled) == 2
+        proc = run("decrypt", str(locked_titled), "--password", "pw",
+                   "-o", str(locked_titled), "--force", expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        print("PASS decrypt metadata preserved; overwrite guard + output==input refusal apply")
+        passed += 1
+
+        # 52. decrypt: an encrypted empty PDF is refused, like encrypt
+        # refuses to encrypt one (encrypt cannot make one, so build it
+        # directly with pypdf)
+        empty_enc = d / "empty-enc.pdf"
+        _we = PdfWriter()
+        _we.encrypt(user_password="pw")
+        with empty_enc.open("wb") as fh:
+            _we.write(fh)
+        assert PdfReader(str(empty_enc)).is_encrypted
+        proc = run("decrypt", str(empty_enc), "--password", "pw",
+                   "-o", str(d / "empty-dec.pdf"), expect_fail=True)
+        assert "nothing to decrypt" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "empty-dec.pdf").exists()
+        print("PASS decrypt encrypted empty PDF refused; no 0-page output written")
+        passed += 1
+
+        # 53. REGRESSION: extract-text on an empty PDF must fail cleanly,
+        # like merge/rotate/compress/watermark/metadata/encrypt do (was:
+        # it exited 0 and wrote a file holding just a newline — or
+        # printed a blank line — silently succeeding on a document
+        # with nothing in it)
+        proc = run("extract-text", str(empty), "--out",
+                   str(d / "empty-text.txt"), expect_fail=True)
+        assert "nothing to extract" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "empty-text.txt").exists()
+        proc = run("extract-text", str(empty), expect_fail=True)
+        assert "nothing to extract" in proc.stderr, proc.stderr
+        assert proc.stdout == "", proc.stdout
+        print("PASS extract-text empty PDF: clean 'nothing to extract' error, no file written, no blank stdout")
+        passed += 1
+
+    print(f"\n{passed}/53 tests passed")
     return 0
 
 

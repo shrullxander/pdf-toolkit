@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """pdf-toolkit: a small offline CLI to merge, split, rotate, watermark,
-compress, extract text from, encrypt, and set metadata on PDFs.
+compress, extract text from, encrypt, decrypt, and set metadata on PDFs.
 
 Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
@@ -11,6 +11,7 @@ Usage:
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
     pdf_toolkit.py extract-text input.pdf --per-page [--out-dir pages/]
     pdf_toolkit.py encrypt input.pdf --password secret -o locked.pdf
+    pdf_toolkit.py decrypt locked.pdf --password secret -o plain.pdf
     pdf_toolkit.py info input.pdf
     pdf_toolkit.py metadata input.pdf [--title T] [--author A] [--clear] -o out.pdf
 
@@ -42,7 +43,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.8.0"
+__version__ = "1.9.0"
 
 
 class ToolkitError(Exception):
@@ -100,8 +101,14 @@ def parse_page_spec(spec: str, page_count: int) -> list[int]:
     return list(dict.fromkeys(pages))
 
 
-def load_reader(path: Path) -> PdfReader:
-    """Open a PDF, raising clean ToolkitErrors for common problems."""
+def load_reader(path: Path, *, allow_encrypted: bool = False) -> PdfReader:
+    """Open a PDF, raising clean ToolkitErrors for common problems.
+
+    With allow_encrypted=True (the decrypt command only) an encrypted
+    file is returned still locked: the caller must decrypt it before
+    touching reader.pages, so the page-tree check is skipped here and
+    must be forced by the caller after decrypting.
+    """
     if not path.exists():
         raise ToolkitError(f"file not found: {path}")
     if not path.is_file():
@@ -112,10 +119,12 @@ def load_reader(path: Path) -> PdfReader:
         raise ToolkitError(f"cannot read {path}: not a valid PDF ({exc})") from exc
     except OSError as exc:
         raise ToolkitError(f"cannot read {path}: {exc}") from exc
-    if reader.is_encrypted:
+    if reader.is_encrypted and not allow_encrypted:
         raise ToolkitError(
             f"{path} is encrypted: pdf-toolkit does not support encrypted PDFs"
         )
+    if allow_encrypted:
+        return reader
     # pypdf resolves the page tree lazily: PdfReader() can succeed on a file
     # whose /Pages entry points at a missing/invalid object, and the error
     # would otherwise surface later as an uncaught traceback from
@@ -237,6 +246,12 @@ def cmd_extract_text(args: argparse.Namespace) -> int:
     if args.out_dir is not None and not args.per_page:
         raise ToolkitError("--out-dir requires --per-page")
     reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        # Every other output-producing command refuses an empty PDF;
+        # extract-text used to exit 0 and write a file holding just
+        # a newline (or print a blank line), silently succeeding on
+        # a document with nothing in it.
+        raise ToolkitError("nothing to extract: input is an empty PDF")
     if args.pages:
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
@@ -660,10 +675,65 @@ def cmd_encrypt(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_decrypt(args: argparse.Namespace) -> int:
+    """Remove password protection from an encrypted PDF.
+
+    Pages and metadata are carried over unchanged; only the encryption
+    is dropped. A wrong password is refused, and a file that is not
+    encrypted at all is refused too — silently copying it unchanged
+    would pretend a decryption happened when nothing did. An empty
+    password is refused, like encrypt does.
+    """
+    if not args.password:
+        raise ToolkitError("--password must not be empty")
+    # Load the input before the output check (see cmd_merge): a missing
+    # input must report "file not found", not "output already exists".
+    # allow_encrypted: load_reader normally refuses encrypted files.
+    reader = load_reader(args.input, allow_encrypted=True)
+    if not reader.is_encrypted:
+        raise ToolkitError(
+            f"{args.input} is not encrypted: nothing to decrypt "
+            "(refusing to copy it unchanged)"
+        )
+    try:
+        unlocked = reader.decrypt(args.password)
+    except Exception as exc:
+        raise ToolkitError(
+            f"cannot decrypt {args.input}: {exc}"
+        ) from exc
+    if unlocked == 0:
+        raise ToolkitError(
+            f"wrong password for {args.input}: cannot decrypt"
+        )
+    # Force the page-tree resolution now that the file is unlocked
+    # (load_reader skips it for encrypted inputs — see its docstring).
+    try:
+        page_count = len(reader.pages)
+    except PdfReadError as exc:
+        raise ToolkitError(
+            f"cannot read {args.input}: not a valid PDF ({exc})"
+        ) from exc
+    if page_count == 0:
+        raise ToolkitError("nothing to decrypt: input is an empty PDF")
+    check_output(args.output, args.force, [args.input])
+    writer = PdfWriter()
+    for page in reader.pages:
+        writer.add_page(page)
+    meta = read_raw_metadata(reader)
+    if meta:
+        writer.add_metadata(meta)
+    write_pdf(writer, args.output)
+    print(
+        f"decrypted {args.input} ({page_count} page(s)) "
+        f"-> {args.output}"
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, rotate, watermark, compress, extract text from, encrypt, inspect, and set metadata on PDF files (offline).",
+        description="Merge, split, rotate, watermark, compress, extract text from, encrypt, decrypt, inspect, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -681,6 +751,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_enc.add_argument("--force", action="store_true",
                        help="overwrite the output file if it exists")
     p_enc.set_defaults(func=cmd_encrypt)
+
+    p_dec = sub.add_parser(
+        "decrypt", help="remove password protection from an encrypted PDF")
+    p_dec.add_argument("input", type=Path, help="input PDF file")
+    p_dec.add_argument("--password", required=True,
+                       help="password that opens the encrypted PDF")
+    p_dec.add_argument("-o", "--output", required=True, type=Path,
+                       help="output PDF file")
+    p_dec.add_argument("--force", action="store_true",
+                       help="overwrite the output file if it exists")
+    p_dec.set_defaults(func=cmd_decrypt)
 
     p_merge = sub.add_parser("merge", help="merge multiple PDFs into one")
     p_merge.add_argument("inputs", nargs="+", type=Path, help="input PDF files")
