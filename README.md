@@ -1,8 +1,8 @@
 # pdf-toolkit
 
 A small offline command-line tool to merge PDFs, split out a page range,
-rotate pages, overlay a watermark, shrink a PDF, extract text, and encrypt
-or decrypt a PDF with a password. One file, two
+rotate pages, overlay a watermark, shrink a PDF, extract text and images,
+and encrypt or decrypt a PDF with a password. One file, two
 dependencies ([pypdf](https://pypdf.readthedocs.io/) and
 [reportlab](https://www.reportlab.com/) — reportlab is only needed for the
 watermark command).
@@ -59,6 +59,13 @@ python pdf_toolkit.py extract-text input.pdf --pages 1,3-5,8 --out text.txt
 
 # Extract text from pages 1-2 into a file
 python pdf_toolkit.py extract-text input.pdf --pages 1-2 --out text.txt
+
+# Extract the embedded images of every page into files named
+# input-page-1-img-1.png, input-page-2-img-1.jpg, ... (extension from
+# the image data; JPEG stays a JPEG, PNG stays a PNG — no re-encoding)
+# into the current directory, or --out-dir images/ to choose a directory
+python pdf_toolkit.py extract-images input.pdf
+python pdf_toolkit.py extract-images input.pdf --pages 1,3-5 --out-dir images/
 
 # Set the title and author (other metadata is preserved)
 python pdf_toolkit.py metadata input.pdf --title "Quarterly Report" --author "Simple" -o tagged.pdf
@@ -132,7 +139,11 @@ the `encrypt` command (user/owner passwords, wrong password rejected,
 metadata preserved, empty password / empty PDF / encrypted input refused),
 the `decrypt` command (round-trip through `encrypt`, wrong password and
 not-encrypted inputs refused, metadata preserved, empty-PDF refusal,
-overwrite guard), and out-of-range /
+overwrite guard), the `extract-images` command (one file per embedded
+image, valid PNG data with the right dimensions, an image drawn twice on
+a page extracted once, `--pages` selection, no-images case exits 0
+without creating the output directory, overwrite guard, empty and
+encrypted PDFs refused), and out-of-range /
 corrupt-input / empty-PDF / missing-input-with-existing-output error handling
 (including out-of-range `--pages` combined with an existing output).
 
@@ -142,6 +153,14 @@ corrupt-input / empty-PDF / missing-input-with-existing-output error handling
   contain no text layer, so `extract-text` returns nothing for them — this
   tool has no OCR. Some PDFs also store text in odd orders or with missing
   spaces, and extraction will reflect that.
+- **Extracted images are exactly what the PDF stores.** `extract-images`
+  writes each embedded image as its own file, no re-encoding — a JPEG comes
+  out a JPEG, a PNG a PNG. An image whose format cannot be recognised from
+  its data is written with a `.bin` extension instead of guessed at, and an
+  exotic image encoding pypdf cannot decode is refused with a clean error
+  naming the page, rather than a traceback. A PDF with no images on the
+  selected pages is not an error: the command prints "no images found"
+  and exits 0.
 - **Encrypted inputs are rejected.** Password-protected files cannot be
   read by any command except `decrypt` (there is no password option for
   opening one elsewhere); `encrypt` creates a password-protected copy of

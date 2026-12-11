@@ -879,7 +879,114 @@ def main() -> int:
         print("PASS extract-text empty PDF: clean 'nothing to extract' error, no file written, no blank stdout")
         passed += 1
 
-    print(f"\n{passed}/53 tests passed")
+        # 54. extract-images: one file per embedded image, named
+        # "<stem>-page-<N>-img-<M>.png"; the same image drawn twice on a
+        # page is one XObject, so it is extracted once; files are valid
+        # PNGs with the right dimensions
+        img2_pdf = d / "img2.pdf"
+        png64 = d / "red64.png"
+        png32 = d / "red32.png"
+        make_png(png64, 64, 64)
+        make_png(png32, 32, 32)
+        c = canvas.Canvas(str(img2_pdf), pagesize=letter)
+        c.drawString(72, 720, "Images page one")
+        c.drawImage(str(png64), 72, 400, width=200, height=200)
+        c.drawImage(str(png64), 300, 400, width=100, height=100)
+        c.showPage()
+        c.drawString(72, 720, "Images page two")
+        c.drawImage(str(png32), 72, 400, width=150, height=150)
+        c.showPage()
+        c.save()
+        assert len(PdfReader(str(img2_pdf)).pages[0].images) == 1
+        assert len(PdfReader(str(img2_pdf)).pages[1].images) == 1
+        imgs_dir = d / "imgs"
+        proc = run("extract-images", str(img2_pdf), "--out-dir", str(imgs_dir))
+        assert "extracted 2 image(s) from 2 page(s)" in proc.stdout, proc.stdout
+        f1 = imgs_dir / "img2-page-1-img-1.png"
+        f2 = imgs_dir / "img2-page-2-img-1.png"
+        assert f1.is_file() and f2.is_file()
+        # no second file for the twice-drawn image on page 1
+        assert not (imgs_dir / "img2-page-1-img-2.png").exists()
+        for f, (w, h) in ((f1, (64, 64)), (f2, (32, 32))):
+            data = f.read_bytes()
+            assert data.startswith(b"\x89PNG\r\n\x1a\n"), data[:8]
+            assert struct.unpack(">II", data[16:24]) == (w, h), (f, data[16:24])
+        print("PASS extract-images: 2 images -> 2 valid PNG files (right dimensions), twice-drawn image extracted once")
+        passed += 1
+
+        # 55. extract-images --pages: only the selected page's images;
+        # --out-dir is created when missing
+        imgs_sel = d / "imgs-sel"
+        assert not imgs_sel.exists()
+        proc = run("extract-images", str(img2_pdf), "--pages", "2",
+                   "--out-dir", str(imgs_sel))
+        assert imgs_sel.is_dir()
+        assert (imgs_sel / "img2-page-2-img-1.png").is_file()
+        assert not (imgs_sel / "img2-page-1-img-1.png").exists()
+        assert "extracted 1 image(s) from 1 page(s)" in proc.stdout, proc.stdout
+        print("PASS extract-images --pages 2: only page 2's image extracted, --out-dir created")
+        passed += 1
+
+        # 56. extract-images on a PDF with no images: exit 0, "no images
+        # found", and the output directory is NOT created (nothing to write)
+        imgs_none = d / "imgs-none"
+        proc = run("extract-images", str(a), "--out-dir", str(imgs_none))
+        assert "no images found" in proc.stdout, proc.stdout
+        assert not imgs_none.exists()
+        assert not list(d.glob("a-page-*-img-*"))
+        print("PASS extract-images with no images: exit 0, 'no images found', no directory created")
+        passed += 1
+
+        # 57. extract-images guards: an existing target blocks the whole
+        # run (no partial output); --force overwrites; empty and
+        # encrypted PDFs are refused like the other subcommands
+        guard_imgs = d / "imgs-guard"
+        guard_imgs.mkdir()
+        sentinel_img = guard_imgs / "img2-page-1-img-1.png"
+        sentinel_img.write_bytes(b"keep me")
+        proc = run("extract-images", str(img2_pdf), "--out-dir",
+                   str(guard_imgs), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert sentinel_img.read_bytes() == b"keep me"
+        assert not (guard_imgs / "img2-page-2-img-1.png").exists()
+        run("extract-images", str(img2_pdf), "--out-dir", str(guard_imgs),
+            "--force")
+        assert (guard_imgs / "img2-page-2-img-1.png").is_file()
+        assert sentinel_img.read_bytes().startswith(b"\x89PNG")
+        proc = run("extract-images", str(empty), "--out-dir",
+                   str(d / "imgs-empty"), expect_fail=True)
+        assert "nothing to extract images from" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (d / "imgs-empty").exists()
+        proc = run("extract-images", str(enc), "--out-dir",
+                   str(d / "imgs-enc"), expect_fail=True)
+        assert "is encrypted" in proc.stderr, proc.stderr
+        assert not (d / "imgs-enc").exists()
+        print("PASS extract-images guards: existing target blocks run (no partial output), --force works, empty + encrypted PDFs refused")
+        passed += 1
+
+        # 58. REGRESSION: extract-text --out must validate the output
+        # BEFORE extracting (was: the output check ran after the
+        # extraction loop, so a corrupt page reported "cannot extract
+        # text" and hid the real problem when the output already
+        # existed — same error-hiding class as tests 36 and 43)
+        sentinel_txt = d / "sentinel.txt"
+        sentinel_txt.write_text("keep me\n", encoding="utf-8")
+        proc = run("extract-text", str(bad_stream), "--out",
+                   str(sentinel_txt), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        assert "cannot extract text" not in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert sentinel_txt.read_text(encoding="utf-8") == "keep me\n"
+        proc = run("extract-text", str(a), "--out",
+                   str(d / "no-such-dir" / "out.txt"), expect_fail=True)
+        assert "output directory does not exist" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        print("PASS extract-text --out validates output before extracting: corrupt input + existing output reports 'already exists', output untouched")
+        passed += 1
+
+    print(f"\n{passed}/58 tests passed")
     return 0
 
 

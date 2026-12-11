@@ -10,6 +10,7 @@ Usage:
     pdf_toolkit.py compress input.pdf -o smaller.pdf
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
     pdf_toolkit.py extract-text input.pdf --per-page [--out-dir pages/]
+    pdf_toolkit.py extract-images input.pdf [--pages 1-2] [--out-dir images/]
     pdf_toolkit.py encrypt input.pdf --password secret -o locked.pdf
     pdf_toolkit.py decrypt locked.pdf --password secret -o plain.pdf
     pdf_toolkit.py info input.pdf
@@ -43,7 +44,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.9.0"
+__version__ = "1.10.0"
 
 
 class ToolkitError(Exception):
@@ -258,6 +259,13 @@ def cmd_extract_text(args: argparse.Namespace) -> int:
         indices = list(range(len(reader.pages)))
     if args.per_page:
         return extract_text_per_page(args, reader, indices)
+    if args.out:
+        # FIX (was: this check ran AFTER the extraction loop below, so a
+        # corrupt page reported "cannot extract text" and hid the real
+        # problem when the output already existed — the same error-hiding
+        # class fixed for merge/split/rotate/metadata. Validate the
+        # output before doing the work, like every other command does.
+        check_output(args.out, args.force, [args.input])
     chunks: list[str] = []
     for idx in indices:
         try:
@@ -274,7 +282,6 @@ def cmd_extract_text(args: argparse.Namespace) -> int:
     # Join page texts with a blank line; keep a trailing newline when writing.
     result = "\n\n".join(chunk.rstrip("\n") for chunk in chunks)
     if args.out:
-        check_output(args.out, args.force, [args.input])
         try:
             args.out.write_text(result + "\n", encoding="utf-8")
         except OSError as exc:
@@ -324,6 +331,107 @@ def extract_text_per_page(
             raise ToolkitError(f"cannot write {target}: {exc}") from exc
         print(f"extracted page {idx + 1} -> {target}")
     print(f"extracted {len(indices)} page(s) -> {out_dir}")
+    return 0
+
+
+def image_extension(data: bytes, name: str) -> str:
+    """Detect an image file extension from the image bytes' magic number.
+
+    pypdf hands back the image re-encoded as a standalone file (a JPEG
+    stays a JPEG, a PNG is rebuilt as a PNG), so the magic bytes are
+    reliable for the common formats. If they match nothing known, fall
+    back to the extension pypdf recorded in the image's own name (it
+    appends one from the filters it saw, e.g. ".png"); anything else is
+    written as ".bin" rather than guessed at.
+    """
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"GIF87a") or data.startswith(b"GIF89a"):
+        return ".gif"
+    if data[:4] in (b"II*\x00", b"MM\x00*"):
+        return ".tif"
+    if data[4:8] == b"ftypjp2" or data.startswith(b"\x00\x00\x00\x0cjP  "):
+        return ".jp2"
+    suffix = Path(name).suffix.lower()
+    if suffix and re.fullmatch(r"\.[a-z0-9]{2,5}", suffix):
+        return suffix
+    return ".bin"
+
+
+def cmd_extract_images(args: argparse.Namespace) -> int:
+    """Extract the embedded images of selected pages into separate files.
+
+    One file per image, named "<stem>-page-<N>-img-<M><ext>" in --out-dir
+    (default: the current directory, created if missing). The extension
+    comes from the image data itself (see image_extension). Images are
+    extracted exactly as stored in the PDF — no re-encoding, no
+    downsampling — so a JPEG comes out a JPEG and a PNG a PNG. An image
+    drawn twice on one page is one XObject, so it is extracted once;
+    the same image on two pages is extracted once per page.
+
+    Like extract-text --per-page, everything is read and validated
+    before anything is written: a refusal (existing file, output ==
+    input, unreadable image) leaves no partial output. A PDF with no
+    images on the selected pages is not an error — it prints "no images
+    found" and exits 0, like extract-text on a textless PDF prints
+    nothing and exits 0.
+    """
+    reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        raise ToolkitError("nothing to extract images from: input is an empty PDF")
+    if args.pages:
+        indices = parse_page_spec(args.pages, len(reader.pages))
+    else:
+        indices = list(range(len(reader.pages)))
+    # Read all images first: listing them can raise on an exotic image
+    # (e.g. an unsupported filter), and that must fail before the
+    # output directory is created or any file is written.
+    found: list[tuple[int, int, bytes, str]] = []
+    for idx in indices:
+        try:
+            images = reader.pages[idx].images
+        except Exception as exc:
+            raise ToolkitError(
+                f"cannot list images on page {idx + 1} of {args.input}: {exc}"
+            ) from exc
+        for num, image in enumerate(images, start=1):
+            try:
+                data = image.data
+            except Exception as exc:
+                raise ToolkitError(
+                    f"cannot extract image {num} from page {idx + 1} "
+                    f"of {args.input}: {exc}"
+                ) from exc
+            found.append((idx, num, data, image_extension(data, image.name)))
+    if not found:
+        print(f"no images found in {args.input}")
+        return 0
+    out_dir = args.out_dir or Path(".")
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise ToolkitError(
+            f"cannot create output directory {out_dir}: {exc}"
+        ) from exc
+    if not out_dir.is_dir():
+        raise ToolkitError(f"output directory is not a directory: {out_dir}")
+    targets = [
+        (idx, num, out_dir / f"{args.input.stem}-page-{idx + 1}-img-{num}{ext}")
+        for idx, num, _, ext in found
+    ]
+    # Validate every target BEFORE writing anything, so a refusal leaves
+    # no partial output (same convention as extract-text --per-page).
+    for _, _, target in targets:
+        check_output(target, args.force, [args.input])
+    for (_, _, data, _), (idx, num, target) in zip(found, targets):
+        try:
+            target.write_bytes(data)
+        except OSError as exc:
+            raise ToolkitError(f"cannot write {target}: {exc}") from exc
+        print(f"extracted page {idx + 1} image {num} -> {target}")
+    print(f"extracted {len(found)} image(s) from {len(indices)} page(s) -> {out_dir}")
     return 0
 
 
@@ -733,7 +841,7 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, rotate, watermark, compress, extract text from, encrypt, decrypt, inspect, and set metadata on PDF files (offline).",
+        description="Merge, split, rotate, watermark, compress, extract text and images from, encrypt, decrypt, inspect, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -810,6 +918,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_text.add_argument("--force", action="store_true",
                         help="overwrite --out file if it exists")
     p_text.set_defaults(func=cmd_extract_text)
+
+    p_img = sub.add_parser(
+        "extract-images", help="extract embedded images into separate files")
+    p_img.add_argument("input", type=Path, help="input PDF file")
+    p_img.add_argument("--pages",
+                       help="page selection, 1-based: e.g. '1,3-5' "
+                            "(default: all pages)")
+    p_img.add_argument("--out-dir", type=Path, default=None,
+                       help="directory for the image files (default: current "
+                            "directory; created if it does not exist)")
+    p_img.add_argument("--force", action="store_true",
+                       help="overwrite image files if they exist")
+    p_img.set_defaults(func=cmd_extract_images)
 
     p_mark = sub.add_parser(
         "watermark", help="overlay watermark text on pages of a PDF")
