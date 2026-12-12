@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """pdf-toolkit: a small offline CLI to merge, split, rotate, watermark,
-compress, extract text from, encrypt, decrypt, and set metadata on PDFs.
+compress, extract text from, encrypt, decrypt, list the outline of, and
+set metadata on PDFs.
 
 Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
@@ -14,6 +15,7 @@ Usage:
     pdf_toolkit.py encrypt input.pdf --password secret -o locked.pdf
     pdf_toolkit.py decrypt locked.pdf --password secret -o plain.pdf
     pdf_toolkit.py info input.pdf
+    pdf_toolkit.py toc input.pdf [--json]
     pdf_toolkit.py metadata input.pdf [--title T] [--author A] [--clear] -o out.pdf
 
 Requires Python 3.10+, pypdf, and reportlab for the watermark command
@@ -25,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import io
+import json
 import logging
 import re
 import sys
@@ -44,7 +47,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.10.0"
+__version__ = "1.11.0"
 
 
 class ToolkitError(Exception):
@@ -246,6 +249,13 @@ def cmd_extract_text(args: argparse.Namespace) -> int:
         )
     if args.out_dir is not None and not args.per_page:
         raise ToolkitError("--out-dir requires --per-page")
+    if args.force and not args.out and not args.per_page:
+        # --force only guards an output file; with text going to stdout
+        # it used to be silently ignored.
+        raise ToolkitError(
+            "--force needs --out or --per-page "
+            "(there is no output file to overwrite)"
+        )
     reader = load_reader(args.input)
     if len(reader.pages) == 0:
         # Every other output-producing command refuses an empty PDF;
@@ -838,10 +848,57 @@ def cmd_decrypt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _outline_entries(reader: PdfReader, outline, level: int = 0) -> list[dict]:
+    """Flatten pypdf's nested outline into [{title, page, level}, ...].
+
+    pypdf represents children as a list directly after their parent
+    Destination. A destination whose page cannot be resolved (broken
+    or external target) gets page None instead of killing the listing.
+    """
+    entries: list[dict] = []
+    for item in outline or []:
+        if isinstance(item, list):
+            entries.extend(_outline_entries(reader, item, level + 1))
+            continue
+        title = str(getattr(item, "title", "") or "").strip() or "(untitled)"
+        try:
+            page = reader.get_destination_page_number(item) + 1
+        except Exception:  # noqa: BLE001 - broken/external destination
+            page = None
+        entries.append({"title": title, "page": page, "level": level})
+    return entries
+
+
+def cmd_toc(args: argparse.Namespace) -> int:
+    """List the PDF outline (bookmarks): title + 1-based page, indented
+    by nesting level. --json prints [{title, page, level}, ...].
+    A PDF with no outline prints a plain note (or [] with --json)
+    and exits 0 — having no bookmarks is not an error.
+    """
+    reader = load_reader(args.input)
+    try:
+        outline = reader.outline
+    except Exception as exc:  # noqa: BLE001 - malformed /Outlines tree
+        raise ToolkitError(
+            f"cannot read outline of {args.input}: {exc}"
+        ) from exc
+    entries = _outline_entries(reader, outline)
+    if args.json:
+        print(json.dumps(entries, indent=2))
+        return 0
+    if not entries:
+        print(f"no outline/bookmarks in {args.input}")
+        return 0
+    for entry in entries:
+        page = entry["page"] if entry["page"] is not None else "?"
+        print(f"{'  ' * entry['level']}{entry['title']} .... {page}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, rotate, watermark, compress, extract text and images from, encrypt, decrypt, inspect, and set metadata on PDF files (offline).",
+        description="Merge, split, rotate, watermark, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -958,6 +1015,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_info = sub.add_parser("info", help="show page count and metadata for a PDF")
     p_info.add_argument("input", type=Path, help="input PDF file")
     p_info.set_defaults(func=cmd_info)
+
+    p_toc = sub.add_parser(
+        "toc", help="list the PDF outline (bookmarks) with page numbers")
+    p_toc.add_argument("input", type=Path, help="input PDF file")
+    p_toc.add_argument("--json", action="store_true",
+                       help="print the outline as JSON "
+                            "([{title, page, level}, ...]) instead of text")
+    p_toc.set_defaults(func=cmd_toc)
 
     p_compress = sub.add_parser(
         "compress", help="shrink a PDF by dropping dead objects and "

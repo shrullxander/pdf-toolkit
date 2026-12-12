@@ -2,6 +2,7 @@
 
 A small offline command-line tool to merge PDFs, split out a page range,
 rotate pages, overlay a watermark, shrink a PDF, extract text and images,
+list the outline (bookmarks),
 and encrypt or decrypt a PDF with a password. One file, two
 dependencies ([pypdf](https://pypdf.readthedocs.io/) and
 [reportlab](https://www.reportlab.com/) — reportlab is only needed for the
@@ -81,6 +82,12 @@ python pdf_toolkit.py metadata input.pdf --clear --title "Quarterly Report" -o c
 # only fields that are actually present are printed
 python pdf_toolkit.py info input.pdf
 
+# List the outline (bookmarks) with 1-based page numbers, indented by
+# nesting level; --json prints [{title, page, level}, ...]. A PDF with
+# no outline prints a plain note and exits 0.
+python pdf_toolkit.py toc input.pdf
+python pdf_toolkit.py toc input.pdf --json
+
 # Encrypt a PDF with a password (128-bit; pages and metadata are
 # carried over unchanged). --owner-password is optional and defaults
 # to the user password.
@@ -139,7 +146,7 @@ the `encrypt` command (user/owner passwords, wrong password rejected,
 metadata preserved, empty password / empty PDF / encrypted input refused),
 the `decrypt` command (round-trip through `encrypt`, wrong password and
 not-encrypted inputs refused, metadata preserved, empty-PDF refusal,
-overwrite guard), the `extract-images` command (one file per embedded
+overwrite guard), the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
 image, valid PNG data with the right dimensions, an image drawn twice on
 a page extracted once, `--pages` selection, no-images case exits 0
 without creating the output directory, overwrite guard, empty and

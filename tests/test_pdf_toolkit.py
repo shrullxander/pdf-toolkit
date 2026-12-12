@@ -9,6 +9,7 @@ the CLI as a subprocess and checks the results. Run from the repo root:
 
 from __future__ import annotations
 
+import json
 import struct
 import subprocess
 import sys
@@ -26,7 +27,7 @@ except ImportError:
     sys.stderr.write("test dependency missing: pip install reportlab\n")
     raise SystemExit(2)
 
-from pypdf import PdfReader  # noqa: E402  (runtime dep, already required)
+from pypdf import PdfReader, PdfWriter  # noqa: E402  (runtime dep, already required)
 
 
 def make_pdf(path: Path, page_texts: list[str]) -> None:
@@ -986,7 +987,52 @@ def main() -> int:
         print("PASS extract-text --out validates output before extracting: corrupt input + existing output reports 'already exists', output untouched")
         passed += 1
 
-    print(f"\n{passed}/58 tests passed")
+
+        # 59. toc: nested outline listed with 1-based pages + indent
+        toc_pdf = d / "toc.pdf"
+        writer = PdfWriter()
+        for i in range(4):
+            writer.add_blank_page(width=612, height=792)
+        writer.add_outline_item("Chapter 1", 0)
+        parent = writer.add_outline_item("Chapter 2", 1)
+        writer.add_outline_item("Section 2.1", 2, parent=parent)
+        writer.add_outline_item("Chapter 3", 3)
+        with toc_pdf.open("wb") as fh:
+            writer.write(fh)
+        proc = run("toc", str(toc_pdf))
+        lines = proc.stdout.strip().splitlines()
+        assert lines == ["Chapter 1 .... 1", "Chapter 2 .... 2",
+                         "  Section 2.1 .... 3", "Chapter 3 .... 4"], lines
+        print("PASS toc: nested outline with pages and indentation")
+        passed += 1
+
+        # 60. toc --json + no-outline PDF is a plain note / [], exit 0
+        proc = run("toc", str(toc_pdf), "--json")
+        data = json.loads(proc.stdout)
+        assert data == [
+            {"title": "Chapter 1", "page": 1, "level": 0},
+            {"title": "Chapter 2", "page": 2, "level": 0},
+            {"title": "Section 2.1", "page": 3, "level": 1},
+            {"title": "Chapter 3", "page": 4, "level": 0},
+        ], data
+        proc = run("toc", str(a))
+        assert "no outline/bookmarks" in proc.stdout, proc.stdout
+        proc = run("toc", str(a), "--json")
+        assert json.loads(proc.stdout) == []
+        proc = run("toc", str(d / "nope.pdf"), expect_fail=True)
+        assert "file not found" in proc.stderr and "Traceback" not in proc.stderr
+        print("PASS toc --json; no outline -> note/[] exit 0; missing file clean error")
+        passed += 1
+
+        # 61. REGRESSION: extract-text --force without --out/--per-page
+        # used to be silently ignored (text went to stdout, exit 0)
+        proc = run("extract-text", str(a), "--force", expect_fail=True)
+        assert "--force needs --out or --per-page" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        print("PASS extract-text --force without an output file is refused, not ignored")
+        passed += 1
+
+    print(f"\n{passed}/61 tests passed")
     return 0
 
 
