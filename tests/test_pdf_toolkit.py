@@ -10,6 +10,7 @@ the CLI as a subprocess and checks the results. Run from the repo root:
 from __future__ import annotations
 
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -1032,7 +1033,210 @@ def main() -> int:
         print("PASS extract-text --force without an output file is refused, not ignored")
         passed += 1
 
-    print(f"\n{passed}/61 tests passed")
+        # 62. stamp: boxed text on all pages by default, top-right,
+        # original text + page count preserved
+        def text_positions(path, needle):
+            """[(x, y, cm)] of needle's text runs, per page."""
+            reader = PdfReader(str(path))
+            per_page = []
+            for page in reader.pages:
+                hits = []
+
+                def visitor(text, cm, tm, font, size, hits=hits):
+                    if needle in text:
+                        hits.append((cm[4] + tm[4], cm[5] + tm[5], cm))
+
+                page.extract_text(visitor_text=visitor)
+                per_page.append(hits)
+            return per_page
+
+        stamped = d / "stamped.pdf"
+        proc = run("stamp", str(b), "--text", "APPROVED", "-o", str(stamped))
+        assert "stamped 3 page(s) with 'APPROVED' at top-right" in proc.stdout, proc.stdout
+        assert page_count(stamped) == 3
+        for i in range(3):
+            assert "APPROVED" in page_text(stamped, i), page_text(stamped, i)
+        assert "Beta page one" in page_text(stamped, 0)
+        # letter page is 612x792: top-right stamp starts right of
+        # centre and near the top (36 pt inset)
+        sx, sy, _ = text_positions(stamped, "APPROVED")[0][0]
+        assert sx > 306 and sy > 700, (sx, sy)
+        print("PASS stamp: 'APPROVED' top-right on all 3 pages, original text + page count preserved")
+        passed += 1
+
+        # 63. stamp --pages/--position/--opacity/--color/--font-size:
+        # only the selected page, bottom-left
+        stamped2 = d / "stamped2.pdf"
+        run("stamp", str(b), "--text", "PAID", "--pages", "2",
+            "--position", "bottom-left", "--opacity", "0.5",
+            "--color", "006100", "--font-size", "24",
+            "-o", str(stamped2))
+        assert "PAID" not in page_text(stamped2, 0)
+        assert "PAID" in page_text(stamped2, 1)
+        assert "PAID" not in page_text(stamped2, 2)
+        positions = text_positions(stamped2, "PAID")
+        assert positions[0] == [] and positions[2] == [], positions
+        sx, sy, _ = positions[1][0]
+        assert sx < 100 and sy < 100, (sx, sy)  # bottom-left, 36 pt inset
+        print("PASS stamp --pages 2 --position bottom-left --opacity/--color/--font-size: only page 2 stamped, bottom-left")
+        passed += 1
+
+        # 64. stamp rejects bad options cleanly, no file written;
+        # overwrite guard and empty-PDF refusal apply too
+        for bad_args in (
+            ("--opacity", "0"), ("--opacity", "1.5"), ("--opacity", "nan"),
+            ("--font-size", "0"), ("--font-size", "nan"),
+            ("--font-size", "inf"), ("--color", "ZZZZZZ"),
+            ("--position", "middle"), ("--pages", "9"),
+        ):
+            proc = run("stamp", str(b), "--text", "X", *bad_args,
+                       "-o", str(d / "badstamp.pdf"), expect_fail=True)
+            assert "Traceback" not in proc.stderr, proc.stderr
+            assert not (d / "badstamp.pdf").exists()
+        proc = run("stamp", str(b), "--text", "   ",
+                   "-o", str(d / "badstamp.pdf"), expect_fail=True)
+        assert "must not be empty" in proc.stderr, proc.stderr
+        # text too wide for the page at the given size: clean refusal
+        # instead of a stamp clipped off the edge
+        proc = run("stamp", str(b), "--text", "X" * 80,
+                   "-o", str(d / "badstamp.pdf"), expect_fail=True)
+        assert "does not fit" in proc.stderr, proc.stderr
+        assert not (d / "badstamp.pdf").exists()
+        proc = run("stamp", str(b), "--text", "X", "-o", str(stamped),
+                   expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        proc = run("stamp", str(empty), "--text", "X",
+                   "-o", str(d / "s-empty.pdf"), expect_fail=True)
+        assert "nothing to stamp" in proc.stderr, proc.stderr
+        assert not (d / "s-empty.pdf").exists()
+        print("PASS stamp bad --opacity/--font-size/--color/--position/--pages/empty/too-wide rejected cleanly; overwrite + empty guards apply")
+        passed += 1
+
+        # 65. REGRESSION: watermark/stamp on a page whose box origin is
+        # not (0, 0). The overlay used to merge at the default origin,
+        # so on /MediaBox [100 100 712 892] the watermark centre sat
+        # at (306, 396) — the un-shifted letter centre — instead of
+        # the visible centre (406, 496), off-centre and partly
+        # outside the visible page.
+        from pypdf.generic import RectangleObject
+
+        offset_src = d / "offset.pdf"
+        reader = PdfReader(str(b))
+        writer = PdfWriter()
+        for page in reader.pages:
+            writer.add_page(page)
+        for page in writer.pages:
+            box = RectangleObject((100, 100, 712, 892))  # letter, shifted
+            page.mediabox = box
+            page.cropbox = box
+        with offset_src.open("wb") as fh:
+            writer.write(fh)
+        offset_marked = d / "offset-marked.pdf"
+        run("watermark", str(offset_src), "--text", "DRAFT",
+            "-o", str(offset_marked))
+        _, _, cm = text_positions(offset_marked, "DRAFT")[0][0]
+        # cm translation is the watermark centre (text is centred on it)
+        assert abs(cm[4] - 406) < 1 and abs(cm[5] - 496) < 1, cm
+        offset_stamped = d / "offset-stamped.pdf"
+        run("stamp", str(offset_src), "--text", "APPROVED",
+            "-o", str(offset_stamped))
+        sx, sy, _ = text_positions(offset_stamped, "APPROVED")[0][0]
+        # top-right inside the shifted box: x past the visible centre
+        # (406), baseline near the visible top (892 - 36 - box height)
+        assert sx > 406 and sy > 800, (sx, sy)
+        print("PASS watermark/stamp honour a non-(0,0) page box origin (centred/placed in the visible box)")
+        passed += 1
+
+        # 66. REGRESSION: watermark --angle/--font-size nan/inf used to
+        # reach reportlab and fail with a cryptic "cannot convert
+        # float NaN to integer" page error; now a clean invalid-option
+        # error, no file written
+        for bad_args in (("--angle", "nan"), ("--angle", "inf"),
+                         ("--font-size", "nan"), ("--font-size", "inf")):
+            proc = run("watermark", str(b), "--text", "X", *bad_args,
+                       "-o", str(d / "badmark2.pdf"), expect_fail=True)
+            assert proc.stderr.strip().startswith("error: invalid"), proc.stderr
+            assert "Traceback" not in proc.stderr
+            assert not (d / "badmark2.pdf").exists()
+        print("PASS watermark --angle/--font-size nan/inf rejected as invalid options, no file written")
+        passed += 1
+
+        # 67. delete-pages: remove 1,3 of 5, rest kept in order,
+        # metadata preserved
+        del_src = d / "del-src.pdf"
+        writer = PdfWriter()
+        for page in PdfReader(str(merged)).pages:
+            writer.add_page(page)
+        writer.add_metadata({"/Title": "Keep Me", "/Author": "Simple"})
+        with del_src.open("wb") as fh:
+            writer.write(fh)
+        trimmed = d / "trimmed.pdf"
+        proc = run("delete-pages", str(del_src), "--pages", "1,3",
+                   "-o", str(trimmed))
+        assert page_count(trimmed) == 3, page_count(trimmed)
+        assert "Alpha page two" in page_text(trimmed, 0)
+        assert "Beta page two" in page_text(trimmed, 1)
+        assert "Beta page three" in page_text(trimmed, 2)
+        meta = PdfReader(str(trimmed)).metadata
+        assert meta.title == "Keep Me" and meta.author == "Simple", meta
+        assert "deleted 2 page(s) (1,3)" in proc.stdout, proc.stdout
+        assert "3 page(s) remain" in proc.stdout, proc.stdout
+        print("PASS delete-pages --pages 1,3: remaining pages in order, metadata preserved")
+        passed += 1
+
+        # 68. delete-pages guards: delete-all refused (also when the
+        # output exists — input validation runs before the output
+        # check), out-of-range, empty, missing input, overwrite/--force,
+        # output == input; duplicates in the spec count once
+        proc = run("delete-pages", str(b), "--pages", "1-3",
+                   "-o", str(d / "none-left.pdf"), expect_fail=True)
+        assert "refusing to delete all" in proc.stderr, proc.stderr
+        assert not (d / "none-left.pdf").exists()
+        proc = run("delete-pages", str(b), "--pages", "1,1-3",
+                   "-o", str(trimmed), expect_fail=True)
+        assert "refusing to delete all" in proc.stderr, proc.stderr
+        proc = run("delete-pages", str(b), "--pages", "9",
+                   "-o", str(d / "bad-del.pdf"), expect_fail=True)
+        assert "out of range" in proc.stderr, proc.stderr
+        assert not (d / "bad-del.pdf").exists()
+        proc = run("delete-pages", str(empty), "--pages", "1",
+                   "-o", str(d / "bad-del.pdf"), expect_fail=True)
+        assert "nothing to delete" in proc.stderr, proc.stderr
+        proc = run("delete-pages", str(d / "nope.pdf"), "--pages", "1",
+                   "-o", str(trimmed), expect_fail=True)
+        assert "file not found" in proc.stderr, proc.stderr
+        proc = run("delete-pages", str(b), "--pages", "2",
+                   "-o", str(trimmed), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        run("delete-pages", str(b), "--pages", "2,2", "-o", str(trimmed),
+            "--force")
+        assert page_count(trimmed) == 2
+        assert "Beta page one" in page_text(trimmed, 0)
+        assert "Beta page three" in page_text(trimmed, 1)
+        proc = run("delete-pages", str(b), "--pages", "1",
+                   "-o", str(b), "--force", expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        assert page_count(b) == 3
+        print("PASS delete-pages guards: delete-all/out-of-range/empty/missing/overwrite/output==input refused cleanly, --force + duplicate spec ok")
+        passed += 1
+
+        # 69. REGRESSION: an output hard-linked to the input has a
+        # different path but the same inode, so the path-identity
+        # check missed it and split --force overwrote/truncated the
+        # input file itself. Now refused like output == input.
+        hard_src = d / "hard-src.pdf"
+        make_pdf(hard_src, ["Hard one", "Hard two"])
+        hard_out = d / "hard-out.pdf"
+        os.link(hard_src, hard_out)
+        proc = run("split", str(hard_src), "--pages", "1",
+                   "-o", str(hard_out), "--force", expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        assert page_count(hard_src) == 2
+        assert "Hard two" in page_text(hard_src, 1)
+        print("PASS fix: output hard-linked to input refused, input untouched")
+        passed += 1
+
+    print(f"\n{passed}/69 tests passed")
     return 0
 
 

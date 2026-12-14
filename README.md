@@ -1,12 +1,14 @@
 # pdf-toolkit
 
 A small offline command-line tool to merge PDFs, split out a page range,
-rotate pages, overlay a watermark, shrink a PDF, extract text and images,
+delete selected pages,
+rotate pages, overlay a watermark, stamp boxed text (e.g. APPROVED),
+shrink a PDF, extract text and images,
 list the outline (bookmarks),
 and encrypt or decrypt a PDF with a password. One file, two
 dependencies ([pypdf](https://pypdf.readthedocs.io/) and
 [reportlab](https://www.reportlab.com/) — reportlab is only needed for the
-watermark command).
+watermark and stamp commands).
 
 ## Install
 
@@ -16,7 +18,7 @@ Requires Python 3.10+.
 pip install -r requirements.txt
 ```
 
-Or just `pip install pypdf reportlab` (reportlab is only needed for `watermark`).
+Or just `pip install pypdf reportlab` (reportlab is only needed for `watermark`/`stamp`).
 
 ## Usage
 
@@ -31,6 +33,11 @@ python pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
 python pdf_toolkit.py split input.pdf --pages 3 -o page3.pdf
 python pdf_toolkit.py split input.pdf --pages 1,3-5 -o selection.pdf
 
+# Delete pages 2 and 4-5, keeping the rest in order (metadata is
+# preserved; deleting every page is refused instead of writing an
+# empty PDF)
+python pdf_toolkit.py delete-pages input.pdf --pages 2,4-5 -o trimmed.pdf
+
 # Extract text to stdout
 python pdf_toolkit.py extract-text input.pdf
 
@@ -43,6 +50,13 @@ python pdf_toolkit.py watermark input.pdf --text DRAFT -o marked.pdf
 # Watermark only page 2, red, half opaque, 30 degrees, larger text
 python pdf_toolkit.py watermark input.pdf --text CONFIDENTIAL --pages 2 \
     --opacity 0.5 --angle 30 --color FF0000 --font-size 72 -o marked.pdf
+
+# Stamp boxed "APPROVED" text at the top-right of every page
+# (horizontal, opaque, red by default — unlike the diagonal watermark)
+python pdf_toolkit.py stamp input.pdf --text APPROVED -o stamped.pdf
+
+# Stamp only pages 1 and 3-5, bottom-left, green, half opaque, larger
+python pdf_toolkit.py stamp input.pdf --text PAID --pages 1,3-5     --position bottom-left --color 006100 --opacity 0.5 --font-size 24     -o stamped.pdf
 
 # Shrink a PDF: rewrites it dropping objects nothing references and
 # re-compressing streams, and reports the size change
@@ -138,6 +152,10 @@ page ranges, comma-list page selections (`1,3-5,8`), extracted text content
 (including `--per-page` mode), rotation, the `watermark` command (all pages,
 `--pages` selection, `--opacity`/`--angle`/`--color`/`--font-size` options,
 bad-option rejection, empty-PDF handling, and a page without a `/MediaBox`),
+the `stamp` command (all pages top-right by default, `--pages`/`--position`/
+`--opacity`/`--color`/`--font-size` options, too-wide text and bad-option
+rejection, empty-PDF and overwrite guards), watermark/stamp placement on a
+page whose box origin is not (0, 0),
 the `compress` command (uncompressed streams shrink, dead objects are
 dropped, `--remove-images` drops images but keeps text, size report),
 the `info` command (page count, size, title/author when present), the
@@ -146,7 +164,7 @@ the `encrypt` command (user/owner passwords, wrong password rejected,
 metadata preserved, empty password / empty PDF / encrypted input refused),
 the `decrypt` command (round-trip through `encrypt`, wrong password and
 not-encrypted inputs refused, metadata preserved, empty-PDF refusal,
-overwrite guard), the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
+overwrite guard), the `delete-pages` command (remaining pages in order, metadata preserved, delete-all / out-of-range / empty / overwrite guards), the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
 image, valid PNG data with the right dimensions, an image drawn twice on
 a page extracted once, `--pages` selection, no-images case exits 0
 without creating the output directory, overwrite guard, empty and
@@ -181,13 +199,20 @@ corrupt-input / empty-PDF / missing-input-with-existing-output error handling
   /Info entries are dropped, and pypdf always stamps `Producer: pypdf` on
   files it writes — so a `--clear` output still carries that one line.
   It does not edit XMP metadata.
-- **Watermark is an overlay, not a flatten.** The watermark text is drawn
+- **Watermark and stamp are overlays, not a flatten.** The text is drawn
   on top of the page content as a real text layer, so it stays extractable
-  (and removable by another PDF tool) — it is a visible mark, not a burn-in.
-  It needs reportlab installed; every other command runs on pypdf alone.
-- **No editing beyond rotation.** It does not reorder (beyond a split selection),
+  (and removable by another PDF tool) — a visible mark, not a burn-in.
+  Both need reportlab installed; every other command runs on pypdf alone.
+  The watermark is centred in the visible (crop) box and the stamp is
+  placed inside it (36 pt inset; `--position` is one of `top-left`,
+  `top-center`, `top-right`, `center`, `bottom-left`, `bottom-center`,
+  `bottom-right`), including pages whose box origin is not (0, 0). On a
+  page with a `/Rotate` entry the mark rotates with the page, like the
+  page content does. A stamp whose boxed text cannot fit the page width
+  at the given `--font-size` is refused instead of clipped.
+- **No editing beyond rotation, watermark, stamp, and page deletion.** It does not reorder (beyond a split selection),
   redact, annotate, or fill forms. It does not preserve
-  interactive form fields, JavaScript, or attachments when merging/splitting/rotating
+  interactive form fields, JavaScript, or attachments when merging/splitting/rotating/deleting pages
   — page content is what survives.
 - **Compress only does what a pypdf rewrite does.** It drops objects nothing
   references and re-compresses streams; it does not downsample or re-encode

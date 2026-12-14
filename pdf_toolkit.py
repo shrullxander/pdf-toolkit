@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""pdf-toolkit: a small offline CLI to merge, split, rotate, watermark,
-compress, extract text from, encrypt, decrypt, list the outline of, and
-set metadata on PDFs.
+"""pdf-toolkit: a small offline CLI to merge, split, delete pages, rotate, watermark,
+stamp, compress, extract text from, encrypt, decrypt, list the outline
+of, and set metadata on PDFs.
 
 Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
     pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
+    pdf_toolkit.py delete-pages input.pdf --pages 2,4-5 -o trimmed.pdf
     pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
     pdf_toolkit.py watermark input.pdf --text DRAFT -o marked.pdf
+    pdf_toolkit.py stamp input.pdf --text APPROVED -o stamped.pdf
     pdf_toolkit.py compress input.pdf -o smaller.pdf
     pdf_toolkit.py extract-text input.pdf [--pages 1-2] [--out text.txt]
     pdf_toolkit.py extract-text input.pdf --per-page [--out-dir pages/]
@@ -18,7 +20,7 @@ Usage:
     pdf_toolkit.py toc input.pdf [--json]
     pdf_toolkit.py metadata input.pdf [--title T] [--author A] [--clear] -o out.pdf
 
-Requires Python 3.10+, pypdf, and reportlab for the watermark command
+Requires Python 3.10+, pypdf, and reportlab for the watermark/stamp commands
 (see requirements.txt).
 No network access, no credentials, no telemetry.
 """
@@ -29,6 +31,8 @@ import argparse
 import io
 import json
 import logging
+import math
+import os
 import re
 import sys
 from pathlib import Path
@@ -38,7 +42,7 @@ from pathlib import Path
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 
 try:
-    from pypdf import PdfReader, PdfWriter
+    from pypdf import PdfReader, PdfWriter, Transformation
     from pypdf.errors import PdfReadError
 except ImportError:  # pragma: no cover
     sys.stderr.write(
@@ -47,7 +51,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.11.0"
+__version__ = "1.13.0"
 
 
 class ToolkitError(Exception):
@@ -149,6 +153,15 @@ def check_output(path: Path, force: bool, inputs: list[Path] | None = None) -> N
             same = path.resolve() == src.resolve()
         except OSError:
             same = path.absolute() == src.absolute()
+        if not same and path.exists() and src.exists():
+            # A hard link has a different path but the same inode:
+            # resolve() alone missed it, so e.g. split --force with
+            # the output hard-linked to the input overwrote (and
+            # truncated) the input file itself.
+            try:
+                same = os.path.samefile(path, src)
+            except OSError:
+                same = False
         if same:
             raise ToolkitError(
                 f"output {path} is the same file as input {src}: "
@@ -209,6 +222,46 @@ def cmd_split(args: argparse.Namespace) -> int:
     print(
         f"split {len(indices)} page(s) ({args.pages}) from {args.input} "
         f"-> {args.output}"
+    )
+    return 0
+
+
+def cmd_delete_pages(args: argparse.Namespace) -> int:
+    """Delete selected pages, keeping the rest in original order.
+
+    The complement of split: --pages names the pages to remove
+    (same 1-based spec, duplicates dropped). Deleting every page
+    is refused — it would write a 0-page PDF, which every other
+    command in this tool treats as empty/useless. Document
+    metadata is carried over unchanged.
+    """
+    # Load the input and validate --pages (including the
+    # delete-everything refusal) BEFORE the output check, like
+    # cmd_split: the real problem must not hide behind "output
+    # already exists".
+    reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        raise ToolkitError("nothing to delete: input is an empty PDF")
+    indices = parse_page_spec(args.pages, len(reader.pages))
+    if len(indices) >= len(reader.pages):
+        raise ToolkitError(
+            f"refusing to delete all {len(reader.pages)} page(s): "
+            "the output would be an empty PDF"
+        )
+    check_output(args.output, args.force, [args.input])
+    delete_set = set(indices)
+    writer = PdfWriter()
+    for i, page in enumerate(reader.pages):
+        if i not in delete_set:
+            writer.add_page(page)
+    meta = read_raw_metadata(reader)
+    if meta:
+        writer.add_metadata(meta)
+    write_pdf(writer, args.output)
+    remaining = len(reader.pages) - len(indices)
+    print(
+        f"deleted {len(indices)} page(s) ({args.pages}) from {args.input}, "
+        f"{remaining} page(s) remain -> {args.output}"
     )
     return 0
 
@@ -485,6 +538,158 @@ def build_watermark_page(
     return PdfReader(buf).pages[0]
 
 
+STAMP_POSITIONS = (
+    "top-left", "top-center", "top-right",
+    "center",
+    "bottom-left", "bottom-center", "bottom-right",
+)
+
+
+def visible_box(page) -> tuple[float, float, float, float]:
+    """(left, bottom, width, height) of the page area a viewer shows.
+
+    That is the crop box (which defaults to the media box). Its
+    origin is not always (0, 0): a page can carry e.g.
+    /MediaBox [100 100 712 892], and an overlay merged at the
+    default origin then lands 100 pt left/below where it should be
+    — off-centre, partly outside the visible page. Callers build
+    the overlay at (width, height) and translate it by
+    (left, bottom) when merging. A page without a /MediaBox raises
+    ValueError out of pypdf here; callers wrap it in a clean error
+    naming the page.
+    """
+    box = page.cropbox
+    left, bottom = float(box.left), float(box.bottom)
+    width, height = float(box.width), float(box.height)
+    if width <= 0 or height <= 0:
+        raise ValueError(f"page box has no area: {width} x {height}")
+    return left, bottom, width, height
+
+
+def build_stamp_page(
+    width: float, height: float, text: str, opacity: float,
+    font_size: float, color: tuple[float, float, float],
+    position: str,
+):
+    """Render one stamp overlay page with reportlab (imported lazily,
+    like the watermark overlay: only watermark/stamp need it).
+
+    The stamp is horizontal bold text inside a rounded rectangle
+    outline, inset 36 pt (half an inch) from the page edges at the
+    chosen position. Raises ToolkitError if the boxed text cannot
+    fit the page width at the given font size, instead of silently
+    clipping it off the edge.
+    """
+    try:
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        from reportlab.pdfgen import canvas
+    except ImportError as exc:  # pragma: no cover - missing-dep runs
+        raise ToolkitError(
+            "stamp needs reportlab: pip install -r requirements.txt"
+        ) from exc
+    margin = 36.0
+    pad_x = font_size * 0.6
+    pad_y = font_size * 0.35
+    text_w = stringWidth(text, "Helvetica-Bold", font_size)
+    box_w = text_w + 2 * pad_x
+    box_h = font_size + 2 * pad_y
+    if box_w > width - 2 * margin or box_h > height - 2 * margin:
+        raise ToolkitError(
+            f"stamp text {text!r} at font size {font_size:g} does not "
+            f"fit a {width:g} x {height:g} pt page: "
+            "shorten --text or reduce --font-size"
+        )
+    if position.endswith("left"):
+        x = margin
+    elif position.endswith("right"):
+        x = width - margin - box_w
+    else:  # top-center, center, bottom-center
+        x = (width - box_w) / 2
+    if position.startswith("top"):
+        y = height - margin - box_h
+    elif position.startswith("bottom"):
+        y = margin
+    else:  # center
+        y = (height - box_h) / 2
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=(width, height))
+    c.saveState()
+    c.setFillAlpha(opacity)
+    c.setStrokeAlpha(opacity)
+    c.setFillColorRGB(*color)
+    c.setStrokeColorRGB(*color)
+    c.setLineWidth(max(1.0, font_size / 12))
+    c.roundRect(x, y, box_w, box_h, font_size * 0.2, stroke=1, fill=0)
+    c.setFont("Helvetica-Bold", font_size)
+    c.drawCentredString(x + box_w / 2, y + box_h / 2 - font_size * 0.35, text)
+    c.restoreState()
+    c.showPage()
+    c.save()
+    buf.seek(0)
+    return PdfReader(buf).pages[0]
+
+
+def cmd_stamp(args: argparse.Namespace) -> int:
+    """Stamp boxed text (e.g. APPROVED) on selected pages of a PDF.
+
+    Unlike the diagonal, translucent watermark, a stamp is
+    horizontal, opaque by default, and boxed, placed at a corner,
+    edge-centre, or the centre of the visible page (36 pt inset).
+    Original text and page count are preserved; only the selected
+    pages are stamped.
+    """
+    if not args.text.strip():
+        raise ToolkitError("--text must not be empty")
+    if not (math.isfinite(args.opacity) and 0 < args.opacity <= 1):
+        raise ToolkitError(
+            f"invalid --opacity {args.opacity}: must be between 0 and 1"
+        )
+    if not (math.isfinite(args.font_size) and args.font_size > 0):
+        raise ToolkitError(
+            f"invalid --font-size {args.font_size}: must be greater than 0"
+        )
+    color = parse_hex_color(args.color)
+    reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        raise ToolkitError("nothing to stamp: input is an empty PDF")
+    if args.pages:
+        # Validate --pages BEFORE the output check (see cmd_split).
+        indices = parse_page_spec(args.pages, len(reader.pages))
+    else:
+        indices = list(range(len(reader.pages)))
+    check_output(args.output, args.force, [args.input])
+    mark = set(indices)
+    # One overlay per distinct visible box (see cmd_watermark).
+    overlays: dict[tuple[float, float, float, float], object] = {}
+    writer = PdfWriter()
+    for i, page in enumerate(reader.pages):
+        try:
+            writer.add_page(page)
+            if i in mark:
+                box = visible_box(page)
+                if box not in overlays:
+                    overlays[box] = build_stamp_page(
+                        box[2], box[3], args.text, args.opacity,
+                        args.font_size, color, args.position,
+                    )
+                writer.pages[i].merge_transformed_page(
+                    overlays[box],  # type: ignore[arg-type]
+                    Transformation().translate(box[0], box[1]),
+                )
+        except ToolkitError:
+            raise
+        except Exception as exc:
+            raise ToolkitError(
+                f"cannot stamp page {i + 1} of {args.input}: {exc}"
+            ) from exc
+    write_pdf(writer, args.output)
+    print(
+        f"stamped {len(indices)} page(s) with {args.text!r} "
+        f"at {args.position} -> {args.output}"
+    )
+    return 0
+
+
 def cmd_watermark(args: argparse.Namespace) -> int:
     """Overlay diagonal watermark text on selected pages of a PDF.
 
@@ -494,11 +699,15 @@ def cmd_watermark(args: argparse.Namespace) -> int:
     """
     if not args.text.strip():
         raise ToolkitError("--text must not be empty")
-    if not 0 < args.opacity <= 1:
+    if not (math.isfinite(args.opacity) and 0 < args.opacity <= 1):
         raise ToolkitError(
             f"invalid --opacity {args.opacity}: must be between 0 and 1"
         )
-    if args.font_size <= 0:
+    if not math.isfinite(args.angle):
+        raise ToolkitError(
+            f"invalid --angle {args.angle}: must be a finite number"
+        )
+    if not (math.isfinite(args.font_size) and args.font_size > 0):
         raise ToolkitError(
             f"invalid --font-size {args.font_size}: must be greater than 0"
         )
@@ -513,9 +722,11 @@ def cmd_watermark(args: argparse.Namespace) -> int:
         indices = list(range(len(reader.pages)))
     check_output(args.output, args.force, [args.input])
     mark = set(indices)
-    # One overlay per distinct page size: pages in a document usually
-    # share a size, so this avoids re-rendering the same overlay.
-    overlays: dict[tuple[float, float], object] = {}
+    # One overlay per distinct visible box: pages in a document
+    # usually share a size, so this avoids re-rendering the same
+    # overlay. The box origin is part of the key because the overlay
+    # is translated by it when merging (see visible_box).
+    overlays: dict[tuple[float, float, float, float], object] = {}
     writer = PdfWriter()
     for i, page in enumerate(reader.pages):
         try:
@@ -524,16 +735,26 @@ def cmd_watermark(args: argparse.Namespace) -> int:
             writer.add_page(page)
             if i in mark:
                 # A page without a /MediaBox raises ValueError out of
-                # page.mediabox (pypdf: "Expected an array of four values
+                # page.cropbox (pypdf: "Expected an array of four values
                 # for /MediaBox, got NullObject"); report it as one clean
                 # error naming the page, not a traceback.
-                size = (float(page.mediabox.width), float(page.mediabox.height))
-                if size not in overlays:
-                    overlays[size] = build_watermark_page(
-                        size[0], size[1], args.text, args.opacity,
+                # FIX: the overlay used to be merged at the default
+                # (0, 0) origin, so on a page whose box does not start
+                # at (0, 0) — e.g. /MediaBox [100 100 712 892] — the
+                # watermark landed shifted by the origin, off-centre
+                # and partly outside the visible page. Build it at
+                # the visible (crop) box size and translate it to the
+                # box origin instead.
+                box = visible_box(page)
+                if box not in overlays:
+                    overlays[box] = build_watermark_page(
+                        box[2], box[3], args.text, args.opacity,
                         args.angle, args.font_size, color,
                     )
-                writer.pages[i].merge_page(overlays[size])  # type: ignore[arg-type]
+                writer.pages[i].merge_transformed_page(
+                    overlays[box],  # type: ignore[arg-type]
+                    Transformation().translate(box[0], box[1]),
+                )
         except ToolkitError:
             raise
         except Exception as exc:
@@ -898,7 +1119,7 @@ def cmd_toc(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, rotate, watermark, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
+        description="Merge, split, delete pages, rotate, watermark, stamp, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -945,6 +1166,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_split.add_argument("--force", action="store_true",
                          help="overwrite the output file if it exists")
     p_split.set_defaults(func=cmd_split)
+
+    p_delete = sub.add_parser(
+        "delete-pages", help="delete selected pages, keep the rest")
+    p_delete.add_argument("input", type=Path, help="input PDF file")
+    p_delete.add_argument("--pages", required=True,
+                          help="pages to delete, 1-based: e.g. '2', '2-4', "
+                               "or '1,3-5' (deleting every page is refused)")
+    p_delete.add_argument("-o", "--output", required=True, type=Path,
+                          help="output PDF file")
+    p_delete.add_argument("--force", action="store_true",
+                          help="overwrite the output file if it exists")
+    p_delete.set_defaults(func=cmd_delete_pages)
 
     p_rotate = sub.add_parser("rotate", help="rotate pages of a PDF clockwise")
     p_rotate.add_argument("input", type=Path, help="input PDF file")
@@ -1011,6 +1244,31 @@ def build_parser() -> argparse.ArgumentParser:
     p_mark.add_argument("--force", action="store_true",
                         help="overwrite the output file if it exists")
     p_mark.set_defaults(func=cmd_watermark)
+
+    p_stamp = sub.add_parser(
+        "stamp", help="stamp boxed text (e.g. APPROVED) on pages of a PDF")
+    p_stamp.add_argument("input", type=Path, help="input PDF file")
+    p_stamp.add_argument("--text", required=True,
+                         help="stamp text, e.g. 'APPROVED'")
+    p_stamp.add_argument("--pages",
+                         help="page selection, 1-based: e.g. '1,3-5' "
+                              "(default: all pages)")
+    p_stamp.add_argument("--position", choices=STAMP_POSITIONS,
+                         default="top-right",
+                         help="where to place the stamp (default: top-right; "
+                              "36 pt inset from the page edges)")
+    p_stamp.add_argument("--opacity", type=float, default=1.0,
+                         help="stamp opacity, 0-1 (default: 1.0)")
+    p_stamp.add_argument("--font-size", type=float, default=18,
+                         help="stamp font size in points (default: 18)")
+    p_stamp.add_argument("--color", default="C00000",
+                         help="stamp colour as 6 hex digits, e.g. '006100' "
+                              "(default: C00000 red)")
+    p_stamp.add_argument("-o", "--output", required=True, type=Path,
+                         help="output PDF file")
+    p_stamp.add_argument("--force", action="store_true",
+                         help="overwrite the output file if it exists")
+    p_stamp.set_defaults(func=cmd_stamp)
 
     p_info = sub.add_parser("info", help="show page count and metadata for a PDF")
     p_info.add_argument("input", type=Path, help="input PDF file")
