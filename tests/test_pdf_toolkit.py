@@ -1236,7 +1236,103 @@ def main() -> int:
         print("PASS fix: output hard-linked to input refused, input untouched")
         passed += 1
 
-    print(f"\n{passed}/69 tests passed")
+        # 70. reorder-pages: explicit order, ranges in both
+        # directions, and the reverse shortcut; metadata preserved
+        reordered = d / "reordered.pdf"
+        proc = run("reorder-pages", str(del_src), "--order", "5,1,3,2,4",
+                   "-o", str(reordered))
+        assert page_count(reordered) == 5, page_count(reordered)
+        for idx, text in enumerate(
+                ("Beta page three", "Alpha page one", "Beta page one",
+                 "Alpha page two", "Beta page two")):
+            assert text in page_text(reordered, idx), (idx, page_text(reordered, idx))
+        meta = PdfReader(str(reordered)).metadata
+        assert meta.title == "Keep Me" and meta.author == "Simple", meta
+        assert "reordered 5 page(s) (5,1,3,2,4)" in proc.stdout, proc.stdout
+        run("reorder-pages", str(b), "--order", "3,1-2",
+            "-o", str(reordered), "--force")
+        assert "Beta page three" in page_text(reordered, 0)
+        assert "Beta page one" in page_text(reordered, 1)
+        assert "Beta page two" in page_text(reordered, 2)
+        run("reorder-pages", str(b), "--order", "3-1",
+            "-o", str(reordered), "--force")
+        assert "Beta page three" in page_text(reordered, 0)
+        assert "Beta page one" in page_text(reordered, 2)
+        run("reorder-pages", str(b), "--order", "reverse",
+            "-o", str(reordered), "--force")
+        assert "Beta page three" in page_text(reordered, 0)
+        assert "Beta page two" in page_text(reordered, 1)
+        assert "Beta page one" in page_text(reordered, 2)
+        print("PASS reorder-pages: explicit order, mixed/descending ranges, reverse, metadata preserved")
+        passed += 1
+
+        # 71. reorder-pages guards: --order must be a strict
+        # permutation — missing, duplicate, out-of-range, and bad
+        # syntax all exit 2 with no file written (also when the
+        # output exists: validation runs before the output check);
+        # empty/missing input, overwrite/--force, output == input,
+        # and hard-linked output refused like delete-pages
+        bad_order = d / "bad-order.pdf"
+        for order, needle in (
+                ("1,3", "missing page(s) 2"),
+                ("1,1,2", "page 1 appears more than once"),
+                ("1,2,4", "out of range"),
+                ("1,2,0", "page numbers start at 1"),
+                ("1,,2", "empty element"),
+                ("abc", "invalid --order"),
+                ("", "empty --order")):
+            proc = run("reorder-pages", str(b), "--order", order,
+                       "-o", str(bad_order), expect_fail=True)
+            assert proc.returncode == 2, (order, proc.returncode, proc.stderr)
+            assert needle in proc.stderr, (order, proc.stderr)
+            assert "Traceback" not in proc.stderr
+            assert not bad_order.exists()
+        proc = run("reorder-pages", str(b), "--order", "1,1,2",
+                   "-o", str(reordered), expect_fail=True)
+        assert proc.returncode == 2 and "more than once" in proc.stderr, proc.stderr
+        proc = run("reorder-pages", str(empty), "--order", "reverse",
+                   "-o", str(bad_order), expect_fail=True)
+        assert "nothing to reorder" in proc.stderr, proc.stderr
+        assert not bad_order.exists()
+        proc = run("reorder-pages", str(d / "nope.pdf"), "--order", "1",
+                   "-o", str(reordered), expect_fail=True)
+        assert "file not found" in proc.stderr, proc.stderr
+        proc = run("reorder-pages", str(b), "--order", "2,1,3",
+                   "-o", str(reordered), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        proc = run("reorder-pages", str(b), "--order", "2,1,3",
+                   "-o", str(b), "--force", expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        assert page_count(b) == 3
+        proc = run("reorder-pages", str(hard_src), "--order", "2,1",
+                   "-o", str(hard_out), "--force", expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        assert "Hard two" in page_text(hard_src, 1)
+        print("PASS reorder-pages guards: missing/duplicate/out-of-range/syntax exit 2, empty/missing/overwrite/output==input/hardlink refused")
+        passed += 1
+
+        # 72. REGRESSION: a page number with thousands of digits
+        # (--pages 999...9) used to raise ValueError out of int()
+        # (Python's 4300-digit conversion limit) as an uncaught
+        # traceback. Now a clean out-of-range error, no file written.
+        huge = "9" * 5000
+        for args in (("split", str(b), "--pages", huge),
+                     ("split", str(b), "--pages", f"1-{huge}"),
+                     ("delete-pages", str(b), "--pages", huge)):
+            proc = run(*args, "-o", str(bad_order), expect_fail=True)
+            assert "out of range" in proc.stderr, proc.stderr[:200]
+            assert "Traceback" not in proc.stderr
+            assert not bad_order.exists()
+        proc = run("reorder-pages", str(b), "--order", f"1,2,{huge}",
+                   "-o", str(bad_order), expect_fail=True)
+        assert proc.returncode == 2, (proc.returncode, proc.stderr[:200])
+        assert "out of range" in proc.stderr, proc.stderr[:200]
+        assert "Traceback" not in proc.stderr
+        assert not bad_order.exists()
+        print("PASS fix: 5000-digit page number rejected cleanly (was: ValueError traceback)")
+        passed += 1
+
+    print(f"\n{passed}/72 tests passed")
     return 0
 
 

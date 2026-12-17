@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""pdf-toolkit: a small offline CLI to merge, split, delete pages, rotate, watermark,
-stamp, compress, extract text from, encrypt, decrypt, list the outline
-of, and set metadata on PDFs.
+"""pdf-toolkit: a small offline CLI to merge, split, delete pages, reorder
+pages, rotate, watermark, stamp, compress, extract text from, encrypt,
+decrypt, list the outline of, and set metadata on PDFs.
 
 Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
     pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
     pdf_toolkit.py delete-pages input.pdf --pages 2,4-5 -o trimmed.pdf
+    pdf_toolkit.py reorder-pages input.pdf --order 3,1,2 -o reordered.pdf
     pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
     pdf_toolkit.py watermark input.pdf --text DRAFT -o marked.pdf
     pdf_toolkit.py stamp input.pdf --text APPROVED -o stamped.pdf
@@ -51,11 +52,42 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 
 class ToolkitError(Exception):
-    """A user-facing error: print cleanly, exit non-zero, no traceback."""
+    """A user-facing error: print cleanly, exit non-zero, no traceback.
+
+    exit_code defaults to 1; reorder-pages --order validation uses 2
+    (the argparse usage-error code), since a bad --order is a bad
+    command line rather than a bad input file.
+    """
+
+    def __init__(self, message: str, exit_code: int = 1) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+def _bounded_page_number(
+    digits: str, page_count: int, exit_code: int = 1
+) -> int:
+    """int(digits) for a page number, without converting absurd input.
+
+    FIX: a spec like --pages 999...9 (5000 digits) used to raise
+    ValueError out of int() — Python refuses int conversions longer
+    than 4300 digits — escaping as an uncaught traceback instead of
+    the clean "error: ... out of range" every other bad spec gets.
+    A number with more than 18 significant digits is out of range for
+    any real document by inspection, so reject it before converting;
+    leading zeros are stripped first so "000...001" still means page 1.
+    """
+    stripped = digits.lstrip("0") or "0"
+    if len(stripped) > 18:
+        raise ToolkitError(
+            f"page number out of range: document has {page_count} page(s)",
+            exit_code=exit_code,
+        )
+    return int(stripped)
 
 
 def parse_page_spec(spec: str, page_count: int) -> list[int]:
@@ -72,7 +104,8 @@ def parse_page_spec(spec: str, page_count: int) -> list[int]:
             raise ToolkitError(f"invalid page spec {spec!r}: empty element")
         m = re.fullmatch(r"(\d+)-(\d+)", part)
         if m:
-            start, end = int(m.group(1)), int(m.group(2))
+            start = _bounded_page_number(m.group(1), page_count)
+            end = _bounded_page_number(m.group(2), page_count)
             if start < 1 or end < 1:
                 raise ToolkitError(
                     f"invalid page range {part!r}: page numbers start at 1"
@@ -90,7 +123,7 @@ def parse_page_spec(spec: str, page_count: int) -> list[int]:
                 )
             pages.extend(range(start - 1, end))
         elif re.fullmatch(r"\d+", part):
-            num = int(part)
+            num = _bounded_page_number(part, page_count)
             if num < 1:
                 raise ToolkitError(
                     f"invalid page spec {spec!r}: page numbers start at 1"
@@ -262,6 +295,114 @@ def cmd_delete_pages(args: argparse.Namespace) -> int:
     print(
         f"deleted {len(indices)} page(s) ({args.pages}) from {args.input}, "
         f"{remaining} page(s) remain -> {args.output}"
+    )
+    return 0
+
+
+def parse_order_spec(spec: str, page_count: int) -> list[int]:
+    """Parse a reorder-pages --order spec into 0-based page indices.
+
+    The spec must be a strict permutation of the document's pages:
+    every page exactly once. Items are single pages ("3"), inclusive
+    ranges in either direction ("1-3" or "3-1"), comma-separated
+    ("3,1-2"), or the shortcut "reverse" for the whole document
+    back to front. Duplicates, missing pages, out-of-range pages,
+    and bad syntax are all refused with exit code 2 (a usage error:
+    the command line is wrong, not the input file) — silently
+    dropping or duplicating a page in a reorder would corrupt the
+    document's contents without the user noticing.
+    """
+    def fail(message: str) -> ToolkitError:
+        return ToolkitError(message, exit_code=2)
+
+    if not spec or not spec.strip():
+        raise fail("empty --order value")
+    if spec.strip().lower() == "reverse":
+        return list(range(page_count - 1, -1, -1))
+    pages: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            raise fail(f"invalid --order {spec!r}: empty element")
+        m = re.fullmatch(r"(\d+)-(\d+)", part)
+        if m:
+            start = _bounded_page_number(m.group(1), page_count, exit_code=2)
+            end = _bounded_page_number(m.group(2), page_count, exit_code=2)
+            if start < 1 or end < 1:
+                raise fail(
+                    f"invalid page range {part!r}: page numbers start at 1"
+                )
+            # Bounds-check BEFORE materialising the range, like
+            # parse_page_spec: "1-50000000" must fail fast, not
+            # allocate a huge list first.
+            for num in (start, end):
+                if num > page_count:
+                    raise fail(
+                        f"page {num} out of range: "
+                        f"document has {page_count} page(s)"
+                    )
+            step = 1 if end >= start else -1
+            pages.extend(range(start - 1, end - 1 + step, step))
+        elif re.fullmatch(r"\d+", part):
+            num = _bounded_page_number(part, page_count, exit_code=2)
+            if num < 1:
+                raise fail(
+                    f"invalid --order {spec!r}: page numbers start at 1"
+                )
+            if num > page_count:
+                raise fail(
+                    f"page {num} out of range: "
+                    f"document has {page_count} page(s)"
+                )
+            pages.append(num - 1)
+        else:
+            raise fail(
+                f"invalid --order {spec!r}: expected e.g. '3,1,2', "
+                "'3,1-2', '3-1', or 'reverse'"
+            )
+    seen: set[int] = set()
+    for idx in pages:
+        if idx in seen:
+            raise fail(
+                f"invalid --order {spec!r}: page {idx + 1} appears "
+                "more than once (every page must appear exactly once)"
+            )
+        seen.add(idx)
+    missing = [i + 1 for i in range(page_count) if i not in seen]
+    if missing:
+        raise fail(
+            f"invalid --order {spec!r}: missing page(s) "
+            f"{','.join(str(n) for n in missing)} "
+            "(every page must appear exactly once)"
+        )
+    return pages
+
+
+def cmd_reorder_pages(args: argparse.Namespace) -> int:
+    """Reorder a PDF's pages into an explicit new order.
+
+    --order names every page exactly once, in its new position
+    (see parse_order_spec); "reverse" flips the whole document.
+    Document metadata is carried over unchanged, like delete-pages.
+    """
+    # Load the input and validate --order BEFORE the output check,
+    # like cmd_delete_pages: the real problem must not hide behind
+    # "output already exists".
+    reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        raise ToolkitError("nothing to reorder: input is an empty PDF")
+    indices = parse_order_spec(args.order, len(reader.pages))
+    check_output(args.output, args.force, [args.input])
+    writer = PdfWriter()
+    for idx in indices:
+        writer.add_page(reader.pages[idx])
+    meta = read_raw_metadata(reader)
+    if meta:
+        writer.add_metadata(meta)
+    write_pdf(writer, args.output)
+    print(
+        f"reordered {len(indices)} page(s) ({args.order}) "
+        f"from {args.input} -> {args.output}"
     )
     return 0
 
@@ -1119,7 +1260,7 @@ def cmd_toc(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, delete pages, rotate, watermark, stamp, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
+        description="Merge, split, delete pages, reorder pages, rotate, watermark, stamp, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1178,6 +1319,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_delete.add_argument("--force", action="store_true",
                           help="overwrite the output file if it exists")
     p_delete.set_defaults(func=cmd_delete_pages)
+
+    p_reorder = sub.add_parser(
+        "reorder-pages", help="reorder pages into an explicit new order")
+    p_reorder.add_argument("input", type=Path, help="input PDF file")
+    p_reorder.add_argument("--order", required=True,
+                           help="new page order, 1-based, every page "
+                                "exactly once: e.g. '3,1,2', '3,1-2', "
+                                "'3-1', or 'reverse'")
+    p_reorder.add_argument("-o", "--output", required=True, type=Path,
+                           help="output PDF file")
+    p_reorder.add_argument("--force", action="store_true",
+                           help="overwrite the output file if it exists")
+    p_reorder.set_defaults(func=cmd_reorder_pages)
 
     p_rotate = sub.add_parser("rotate", help="rotate pages of a PDF clockwise")
     p_rotate.add_argument("input", type=Path, help="input PDF file")
@@ -1328,7 +1482,7 @@ def main(argv: list[str] | None = None) -> int:
         return args.func(args)
     except ToolkitError as exc:
         print(f"error: {exc}", file=sys.stderr)
-        return 1
+        return exc.exit_code
 
 
 if __name__ == "__main__":

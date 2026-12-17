@@ -1,7 +1,7 @@
 # pdf-toolkit
 
 A small offline command-line tool to merge PDFs, split out a page range,
-delete selected pages,
+delete selected pages, reorder pages,
 rotate pages, overlay a watermark, stamp boxed text (e.g. APPROVED),
 shrink a PDF, extract text and images,
 list the outline (bookmarks),
@@ -37,6 +37,13 @@ python pdf_toolkit.py split input.pdf --pages 1,3-5 -o selection.pdf
 # preserved; deleting every page is refused instead of writing an
 # empty PDF)
 python pdf_toolkit.py delete-pages input.pdf --pages 2,4-5 -o trimmed.pdf
+
+# Reorder pages into an explicit new order (metadata is preserved).
+# --order must list every page exactly once; ranges work in both
+# directions and "reverse" flips the whole document.
+python pdf_toolkit.py reorder-pages input.pdf --order 3,1,2 -o reordered.pdf
+python pdf_toolkit.py reorder-pages input.pdf --order 3,1-2 -o reordered.pdf
+python pdf_toolkit.py reorder-pages input.pdf --order reverse -o reordered.pdf
 
 # Extract text to stdout
 python pdf_toolkit.py extract-text input.pdf
@@ -130,6 +137,14 @@ kept in the order given; duplicates are dropped (`1,1-2` selects pages 1-2).
 A reversed range (`3-1`), page `0`, or a page beyond the document's page
 count is rejected with a clean error and no output file is written.
 
+`reorder-pages --order` uses the same item syntax (single pages and
+inclusive ranges, comma-separated), except ranges may also run backwards
+(`3-1` means pages 3, 2, 1) and the whole spec may be the shortcut
+`reverse`. Unlike `--pages`, the order must be a strict permutation of
+the document: every page exactly once. A missing page, a duplicate, an
+out-of-range page, or bad syntax is rejected with exit code 2 and no
+output file is written — pages are never silently dropped or duplicated.
+
 By default the tool refuses to overwrite an existing output file; pass
 `--force` to overwrite. The same guard applies to every `--per-page` file:
 if any target file already exists the command fails before writing anything.
@@ -164,7 +179,7 @@ the `encrypt` command (user/owner passwords, wrong password rejected,
 metadata preserved, empty password / empty PDF / encrypted input refused),
 the `decrypt` command (round-trip through `encrypt`, wrong password and
 not-encrypted inputs refused, metadata preserved, empty-PDF refusal,
-overwrite guard), the `delete-pages` command (remaining pages in order, metadata preserved, delete-all / out-of-range / empty / overwrite guards), the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
+overwrite guard), the `delete-pages` command (remaining pages in order, metadata preserved, delete-all / out-of-range / empty / overwrite guards), the `reorder-pages` command (explicit order, mixed/descending ranges, `reverse`, metadata preserved, missing/duplicate/out-of-range `--order` rejected with exit 2, empty / overwrite / output==input / hardlink guards), the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
 image, valid PNG data with the right dimensions, an image drawn twice on
 a page extracted once, `--pages` selection, no-images case exits 0
 without creating the output directory, overwrite guard, empty and
@@ -210,9 +225,12 @@ corrupt-input / empty-PDF / missing-input-with-existing-output error handling
   page with a `/Rotate` entry the mark rotates with the page, like the
   page content does. A stamp whose boxed text cannot fit the page width
   at the given `--font-size` is refused instead of clipped.
-- **No editing beyond rotation, watermark, stamp, and page deletion.** It does not reorder (beyond a split selection),
-  redact, annotate, or fill forms. It does not preserve
-  interactive form fields, JavaScript, or attachments when merging/splitting/rotating/deleting pages
+- **No editing beyond rotation, watermark, stamp, page deletion, and
+  page reordering.** It does not redact, annotate, or fill forms.
+  Reordering requires listing every page exactly once (no dropping or
+  duplicating pages — use `split`/`delete-pages` for that). It does not
+  preserve interactive form fields, JavaScript, or attachments when
+  merging/splitting/rotating/deleting/reordering pages
   — page content is what survives.
 - **Compress only does what a pypdf rewrite does.** It drops objects nothing
   references and re-compresses streams; it does not downsample or re-encode
