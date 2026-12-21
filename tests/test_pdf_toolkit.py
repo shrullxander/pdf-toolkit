@@ -1332,7 +1332,118 @@ def main() -> int:
         print("PASS fix: 5000-digit page number rejected cleanly (was: ValueError traceback)")
         passed += 1
 
-    print(f"\n{passed}/72 tests passed")
+        # 73. insert-pages: selected pages of the insert file land
+        # before the base's page --at, in the order given; the base
+        # document's metadata is preserved
+        inserted = d / "inserted.pdf"
+        proc = run("insert-pages", str(titled), str(b), "--at", "2",
+                   "--pages", "3,1", "-o", str(inserted))
+        assert page_count(inserted) == 4, page_count(inserted)
+        for idx, text in enumerate(
+                ("Alpha page one", "Beta page three", "Beta page one",
+                 "Alpha page two")):
+            assert text in page_text(inserted, idx), (
+                idx, page_text(inserted, idx))
+        meta = PdfReader(str(inserted)).metadata
+        assert meta.title == "Secret Doc", meta
+        assert "inserted 2 page(s) (3,1)" in proc.stdout, proc.stdout
+        assert "at position 2" in proc.stdout, proc.stdout
+        assert "4 page(s) total" in proc.stdout, proc.stdout
+        print("PASS insert-pages --at 2 --pages 3,1: pages inserted in order before base page 2, base metadata preserved")
+        passed += 1
+
+        # 74. insert-pages: --at 1 prepends, --at count+1 appends,
+        # and without --pages every page of the insert file is taken;
+        # an empty base accepts --at 1 (its only position)
+        run("insert-pages", str(a), str(b), "--at", "1", "--pages", "2",
+            "-o", str(inserted), "--force")
+        assert page_count(inserted) == 3
+        assert "Beta page two" in page_text(inserted, 0)
+        assert "Alpha page one" in page_text(inserted, 1)
+        run("insert-pages", str(a), str(b), "--at", "3",
+            "-o", str(inserted), "--force")
+        assert page_count(inserted) == 5
+        assert "Alpha page two" in page_text(inserted, 1)
+        assert "Beta page one" in page_text(inserted, 2)
+        assert "Beta page three" in page_text(inserted, 4)
+        run("insert-pages", str(empty), str(b), "--at", "1",
+            "-o", str(inserted), "--force")
+        assert page_count(inserted) == 3
+        assert "Beta page one" in page_text(inserted, 0)
+        print("PASS insert-pages: --at 1 prepends, --at count+1 appends all pages by default, empty base accepts --at 1")
+        passed += 1
+
+        # 75. insert-pages guards: a bad --at or --pages exits 2 and
+        # writes nothing (also when the output exists: validation
+        # runs before the output check, leaving it untouched);
+        # missing/empty insert file, overwrite/--force, and
+        # output == base or insert file refused
+        bad_insert = d / "bad-insert.pdf"
+        for extra, needle in (
+                (("--at", "0"), "position out of range"),
+                (("--at", "4"), "position out of range"),
+                (("--at", "-1"), "invalid --at"),
+                (("--at", "abc"), "invalid --at"),
+                (("--at", "1.5"), "invalid --at"),
+                (("--at", "9" * 5000), "position out of range"),
+                (("--at", "2", "--pages", "9"), "out of range"),
+                (("--at", "2", "--pages", "3-1"), "start (3) > end (1)"),
+                (("--at", "2", "--pages", ""), "empty --pages")):
+            proc = run("insert-pages", str(a), str(b), *extra,
+                       "-o", str(bad_insert), expect_fail=True)
+            assert proc.returncode == 2, (extra, proc.returncode, proc.stderr)
+            assert needle in proc.stderr, (extra, proc.stderr[:200])
+            assert "Traceback" not in proc.stderr
+            assert not bad_insert.exists()
+        sentinel_bytes = reordered.read_bytes()
+        proc = run("insert-pages", str(a), str(b), "--at", "9",
+                   "-o", str(reordered), expect_fail=True)
+        assert proc.returncode == 2 and "out of range" in proc.stderr
+        assert reordered.read_bytes() == sentinel_bytes  # untouched
+        proc = run("insert-pages", str(empty), str(b), "--at", "2",
+                   "-o", str(bad_insert), expect_fail=True)
+        assert proc.returncode == 2 and "out of range" in proc.stderr
+        assert not bad_insert.exists()
+        proc = run("insert-pages", str(a), str(d / "nope.pdf"),
+                   "--at", "1", "-o", str(bad_insert), expect_fail=True)
+        assert "file not found" in proc.stderr, proc.stderr
+        assert not bad_insert.exists()
+        proc = run("insert-pages", str(a), str(empty), "--at", "1",
+                   "-o", str(bad_insert), expect_fail=True)
+        assert "nothing to insert" in proc.stderr, proc.stderr
+        assert not bad_insert.exists()
+        proc = run("insert-pages", str(a), str(b), "--at", "2",
+                   "-o", str(inserted), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        for target in (a, b):
+            proc = run("insert-pages", str(a), str(b), "--at", "2",
+                       "-o", str(target), "--force", expect_fail=True)
+            assert "same file as input" in proc.stderr, proc.stderr
+        assert page_count(a) == 2 and page_count(b) == 3
+        print("PASS insert-pages guards: bad --at/--pages exit 2 no output, missing/empty insert, overwrite, output==base/insert refused")
+        passed += 1
+
+        # 76. REGRESSION: an output target that is a directory used
+        # to pass the output check under --force and fail only at
+        # write time, so extract-text --per-page wrote page 1's file
+        # before hitting page 2's directory target (partial output).
+        # Now refused up front, before anything is written.
+        dir_guard = d / "dir-guard"
+        dir_guard.mkdir()
+        (dir_guard / "b-page-2.txt").mkdir()
+        proc = run("extract-text", str(b), "--per-page", "--out-dir",
+                   str(dir_guard), "--force", expect_fail=True)
+        assert "output is a directory" in proc.stderr, proc.stderr
+        assert "Traceback" not in proc.stderr
+        assert not (dir_guard / "b-page-1.txt").exists()
+        assert not (dir_guard / "b-page-3.txt").exists()
+        proc = run("split", str(b), "--pages", "1", "-o", str(dir_guard),
+                   "--force", expect_fail=True)
+        assert "output is a directory" in proc.stderr, proc.stderr
+        print("PASS fix: directory output target refused up front, no partial --per-page output (was: page 1 written, then failure)")
+        passed += 1
+
+    print(f"\n{passed}/76 tests passed")
     return 0
 
 

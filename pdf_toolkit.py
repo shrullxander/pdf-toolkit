@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """pdf-toolkit: a small offline CLI to merge, split, delete pages, reorder
-pages, rotate, watermark, stamp, compress, extract text from, encrypt,
-decrypt, list the outline of, and set metadata on PDFs.
+pages, insert pages from another PDF, rotate, watermark, stamp, compress,
+extract text from, encrypt, decrypt, list the outline of, and set metadata
+on PDFs.
 
 Usage:
     pdf_toolkit.py merge a.pdf b.pdf -o merged.pdf
     pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
     pdf_toolkit.py delete-pages input.pdf --pages 2,4-5 -o trimmed.pdf
     pdf_toolkit.py reorder-pages input.pdf --order 3,1,2 -o reordered.pdf
+    pdf_toolkit.py insert-pages base.pdf insert.pdf --at 2 --pages 1,3-5 -o out.pdf
     pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
     pdf_toolkit.py watermark input.pdf --text DRAFT -o marked.pdf
     pdf_toolkit.py stamp input.pdf --text APPROVED -o stamped.pdf
@@ -52,15 +54,16 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.14.0"
+__version__ = "1.15.0"
 
 
 class ToolkitError(Exception):
     """A user-facing error: print cleanly, exit non-zero, no traceback.
 
-    exit_code defaults to 1; reorder-pages --order validation uses 2
-    (the argparse usage-error code), since a bad --order is a bad
-    command line rather than a bad input file.
+    exit_code defaults to 1; reorder-pages --order and insert-pages
+    --at/--pages validation use 2 (the argparse usage-error code),
+    since a bad position/selection is a bad command line rather than
+    a bad input file.
     """
 
     def __init__(self, message: str, exit_code: int = 1) -> None:
@@ -90,53 +93,64 @@ def _bounded_page_number(
     return int(stripped)
 
 
-def parse_page_spec(spec: str, page_count: int) -> list[int]:
+def parse_page_spec(
+    spec: str, page_count: int, exit_code: int = 1
+) -> list[int]:
     """Parse a 1-based page spec like "3", "2-4", or "1,3-5" into 0-based indices.
 
     Raises ToolkitError on bad syntax or out-of-range pages.
     """
     if not spec or not spec.strip():
-        raise ToolkitError("empty --pages value")
+        raise ToolkitError("empty --pages value", exit_code=exit_code)
     pages: list[int] = []
     for part in spec.split(","):
         part = part.strip()
         if not part:
-            raise ToolkitError(f"invalid page spec {spec!r}: empty element")
+            raise ToolkitError(
+                f"invalid page spec {spec!r}: empty element",
+                exit_code=exit_code,
+            )
         m = re.fullmatch(r"(\d+)-(\d+)", part)
         if m:
-            start = _bounded_page_number(m.group(1), page_count)
-            end = _bounded_page_number(m.group(2), page_count)
+            start = _bounded_page_number(m.group(1), page_count, exit_code=exit_code)
+            end = _bounded_page_number(m.group(2), page_count, exit_code=exit_code)
             if start < 1 or end < 1:
                 raise ToolkitError(
-                    f"invalid page range {part!r}: page numbers start at 1"
+                    f"invalid page range {part!r}: page numbers start at 1",
+                    exit_code=exit_code,
                 )
             if start > end:
                 raise ToolkitError(
-                    f"invalid page range {part!r}: start ({start}) > end ({end})"
+                    f"invalid page range {part!r}: start ({start}) > end ({end})",
+                    exit_code=exit_code,
                 )
             # Bounds-check BEFORE materialising the range: a spec like
             # "1-50000000" on a 2-page document used to allocate ~2 GB
             # and take ~13 s before the out-of-range error fired.
             if end > page_count:
                 raise ToolkitError(
-                    f"page {end} out of range: document has {page_count} page(s)"
+                    f"page {end} out of range: document has {page_count} page(s)",
+                    exit_code=exit_code,
                 )
             pages.extend(range(start - 1, end))
         elif re.fullmatch(r"\d+", part):
-            num = _bounded_page_number(part, page_count)
+            num = _bounded_page_number(part, page_count, exit_code=exit_code)
             if num < 1:
                 raise ToolkitError(
-                    f"invalid page spec {spec!r}: page numbers start at 1"
+                    f"invalid page spec {spec!r}: page numbers start at 1",
+                    exit_code=exit_code,
                 )
             pages.append(num - 1)
         else:
             raise ToolkitError(
-                f"invalid page spec {spec!r}: expected e.g. '3', '2-4', or '1,3-5'"
+                f"invalid page spec {spec!r}: expected e.g. '3', '2-4', or '1,3-5'",
+                exit_code=exit_code,
             )
     for idx in pages:
         if idx < 0 or idx >= page_count:
             raise ToolkitError(
-                f"page {idx + 1} out of range: document has {page_count} page(s)"
+                f"page {idx + 1} out of range: document has {page_count} page(s)",
+                exit_code=exit_code,
             )
     # Preserve order, drop duplicates (e.g. "1,1-2").
     return list(dict.fromkeys(pages))
@@ -200,6 +214,17 @@ def check_output(path: Path, force: bool, inputs: list[Path] | None = None) -> N
                 f"output {path} is the same file as input {src}: "
                 "refusing to overwrite an input file"
             )
+    # FIX: a directory (or FIFO/device/broken symlink) as the output
+    # used to pass this check under --force and fail only at write
+    # time — for the multi-file commands (extract-text --per-page,
+    # extract-images) that left partial output behind: earlier files
+    # were already written when a later target turned out to be a
+    # directory. Refuse a non-regular-file output up front, before
+    # anything is written, --force or not.
+    if path.is_dir():
+        raise ToolkitError(f"output is a directory: {path}")
+    if (path.exists() or path.is_symlink()) and not path.is_file():
+        raise ToolkitError(f"output is not a regular file: {path}")
     if path.exists() and not force:
         raise ToolkitError(
             f"output already exists: {path} (use --force to overwrite)"
@@ -403,6 +428,103 @@ def cmd_reorder_pages(args: argparse.Namespace) -> int:
     print(
         f"reordered {len(indices)} page(s) ({args.order}) "
         f"from {args.input} -> {args.output}"
+    )
+    return 0
+
+
+def parse_insert_at(value: str, base_count: int) -> int:
+    """Parse insert-pages --at: a 1-based insertion position.
+
+    --at N puts the inserted pages immediately before the base
+    document's current page N, so --at 1 prepends and
+    --at <page count + 1> appends after the last page. Anything
+    outside 1..count+1 (or not a plain integer) is refused with
+    exit code 2, like a bad reorder-pages --order: the command
+    line is wrong, not the input file.
+    """
+    def fail(message: str) -> ToolkitError:
+        return ToolkitError(message, exit_code=2)
+
+    text = value.strip()
+    if not re.fullmatch(r"\d+", text):
+        raise fail(
+            f"invalid --at {value!r}: expected a 1-based position, "
+            f"1 to {base_count + 1} for a {base_count}-page document "
+            f"(--at {base_count + 1} appends at the end)"
+        )
+    # Bound the conversion like _bounded_page_number: a 5000-digit
+    # --at must fail cleanly, not raise ValueError out of int().
+    stripped = text.lstrip("0") or "0"
+    if len(stripped) > 18:
+        raise fail(
+            f"invalid --at: position out of range: base document has "
+            f"{base_count} page(s), valid positions are "
+            f"1 to {base_count + 1}"
+        )
+    num = int(stripped)
+    if num < 1 or num > base_count + 1:
+        raise fail(
+            f"invalid --at {num}: position out of range: base document "
+            f"has {base_count} page(s), valid positions are "
+            f"1 to {base_count + 1} (--at {base_count + 1} appends "
+            "at the end)"
+        )
+    return num
+
+
+def cmd_insert_pages(args: argparse.Namespace) -> int:
+    """Insert pages from another PDF into a base PDF at a position.
+
+    --at is 1-based: the inserted pages land immediately before the
+    base's current page N (--at 1 prepends, --at count+1 appends).
+    --pages selects which pages of the insert file to take, with
+    the usual spec syntax ('1,3-5', order kept, duplicates dropped);
+    without --pages every page of the insert file is inserted. A
+    bad --at or --pages exits 2 and writes nothing. The base
+    document's metadata is carried over, like delete/reorder-pages;
+    an empty base is allowed (--at 1 is then the only position),
+    but an empty insert file has nothing to insert and is refused.
+    """
+    # Load both inputs and validate --at/--pages BEFORE the output
+    # check, like cmd_reorder_pages: the real problem must not hide
+    # behind "output already exists", and no partial output is left.
+    base = load_reader(args.input)
+    insert = load_reader(args.insert)
+    if len(insert.pages) == 0:
+        raise ToolkitError(
+            f"nothing to insert: {args.insert} is an empty PDF"
+        )
+    at = parse_insert_at(args.at, len(base.pages))
+    if args.pages is not None:
+        indices = parse_page_spec(
+            args.pages, len(insert.pages), exit_code=2
+        )
+    else:
+        indices = list(range(len(insert.pages)))
+    check_output(args.output, args.force, [args.input, args.insert])
+    writer = PdfWriter()
+    try:
+        for page in base.pages[:at - 1]:
+            writer.add_page(page)
+        for idx in indices:
+            writer.add_page(insert.pages[idx])
+        for page in base.pages[at - 1:]:
+            writer.add_page(page)
+        meta = read_raw_metadata(base)
+        if meta:
+            writer.add_metadata(meta)
+    except Exception as exc:
+        raise ToolkitError(
+            f"cannot insert pages from {args.insert} into "
+            f"{args.input}: {exc}"
+        ) from exc
+    write_pdf(writer, args.output)
+    total = len(base.pages) + len(indices)
+    selection = f" ({args.pages})" if args.pages is not None else ""
+    print(
+        f"inserted {len(indices)} page(s){selection} from {args.insert} "
+        f"at position {at} into {args.input} "
+        f"({total} page(s) total) -> {args.output}"
     )
     return 0
 
@@ -1260,7 +1382,7 @@ def cmd_toc(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, delete pages, reorder pages, rotate, watermark, stamp, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
+        description="Merge, split, delete pages, reorder pages, insert pages from another PDF, rotate, watermark, stamp, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1332,6 +1454,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_reorder.add_argument("--force", action="store_true",
                            help="overwrite the output file if it exists")
     p_reorder.set_defaults(func=cmd_reorder_pages)
+
+    p_insert = sub.add_parser(
+        "insert-pages",
+        help="insert pages from another PDF at a given position")
+    p_insert.add_argument("input", type=Path, help="base PDF file")
+    p_insert.add_argument("insert", type=Path,
+                          help="PDF file to take the inserted pages from")
+    p_insert.add_argument("--at", required=True,
+                          help="1-based position in the base document: "
+                               "the inserted pages land immediately "
+                               "before its current page N (--at 1 "
+                               "prepends, --at <page count + 1> "
+                               "appends at the end)")
+    p_insert.add_argument("--pages",
+                          help="pages of the insert file to take, "
+                               "1-based: e.g. '1,3-5' "
+                               "(default: all its pages)")
+    p_insert.add_argument("-o", "--output", required=True, type=Path,
+                          help="output PDF file")
+    p_insert.add_argument("--force", action="store_true",
+                          help="overwrite the output file if it exists")
+    p_insert.set_defaults(func=cmd_insert_pages)
 
     p_rotate = sub.add_parser("rotate", help="rotate pages of a PDF clockwise")
     p_rotate.add_argument("input", type=Path, help="input PDF file")

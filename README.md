@@ -2,7 +2,7 @@
 
 A small offline command-line tool to merge PDFs, split out a page range,
 delete selected pages, reorder pages,
-rotate pages, overlay a watermark, stamp boxed text (e.g. APPROVED),
+insert pages from another PDF, rotate pages, overlay a watermark, stamp boxed text (e.g. APPROVED),
 shrink a PDF, extract text and images,
 list the outline (bookmarks),
 and encrypt or decrypt a PDF with a password. One file, two
@@ -44,6 +44,13 @@ python pdf_toolkit.py delete-pages input.pdf --pages 2,4-5 -o trimmed.pdf
 python pdf_toolkit.py reorder-pages input.pdf --order 3,1,2 -o reordered.pdf
 python pdf_toolkit.py reorder-pages input.pdf --order 3,1-2 -o reordered.pdf
 python pdf_toolkit.py reorder-pages input.pdf --order reverse -o reordered.pdf
+
+# Insert pages 1 and 3-5 of insert.pdf into base.pdf before its page 2
+# (base metadata is preserved). --at is 1-based: --at 1 prepends and
+# --at <page count + 1> appends at the end. Without --pages, every page
+# of the insert file is inserted.
+python pdf_toolkit.py insert-pages base.pdf insert.pdf --at 2 --pages 1,3-5 -o out.pdf
+python pdf_toolkit.py insert-pages base.pdf insert.pdf --at 1 -o out.pdf
 
 # Extract text to stdout
 python pdf_toolkit.py extract-text input.pdf
@@ -145,6 +152,17 @@ the document: every page exactly once. A missing page, a duplicate, an
 out-of-range page, or bad syntax is rejected with exit code 2 and no
 output file is written — pages are never silently dropped or duplicated.
 
+`insert-pages base.pdf insert.pdf --at N [--pages 1,3-5] -o out.pdf` inserts
+pages from a second PDF into the base document. `--at N` is the 1-based
+position the inserted pages occupy: they land immediately before the base's
+current page `N`, so `--at 1` prepends and `--at <page count + 1>` appends
+after the last page. `--pages` selects which pages of the insert file to
+take (same syntax as everywhere else, order kept, duplicates dropped) and
+defaults to all of them. A bad `--at` (0, beyond count + 1, or not an
+integer) or a bad `--pages` is rejected with exit code 2 and no output file
+is written. The base document's metadata is preserved; an empty insert file
+is refused, while an empty base accepts `--at 1` (its only position).
+
 By default the tool refuses to overwrite an existing output file; pass
 `--force` to overwrite. The same guard applies to every `--per-page` file:
 if any target file already exists the command fails before writing anything.
@@ -179,7 +197,7 @@ the `encrypt` command (user/owner passwords, wrong password rejected,
 metadata preserved, empty password / empty PDF / encrypted input refused),
 the `decrypt` command (round-trip through `encrypt`, wrong password and
 not-encrypted inputs refused, metadata preserved, empty-PDF refusal,
-overwrite guard), the `delete-pages` command (remaining pages in order, metadata preserved, delete-all / out-of-range / empty / overwrite guards), the `reorder-pages` command (explicit order, mixed/descending ranges, `reverse`, metadata preserved, missing/duplicate/out-of-range `--order` rejected with exit 2, empty / overwrite / output==input / hardlink guards), the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
+overwrite guard), the `delete-pages` command (remaining pages in order, metadata preserved, delete-all / out-of-range / empty / overwrite guards), the `reorder-pages` command (explicit order, mixed/descending ranges, `reverse`, metadata preserved, missing/duplicate/out-of-range `--order` rejected with exit 2, empty / overwrite / output==input / hardlink guards), the `insert-pages` command (insert before a 1-based position, `--at 1` prepends, `--at count+1` appends, `--pages` selection or all pages, base metadata preserved, bad `--at`/`--pages` rejected with exit 2 and no output, empty insert / overwrite / output==base-or-insert guards), a directory as an output target refused up front with no partial `--per-page` output, the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
 image, valid PNG data with the right dimensions, an image drawn twice on
 a page extracted once, `--pages` selection, no-images case exits 0
 without creating the output directory, overwrite guard, empty and
@@ -225,12 +243,12 @@ corrupt-input / empty-PDF / missing-input-with-existing-output error handling
   page with a `/Rotate` entry the mark rotates with the page, like the
   page content does. A stamp whose boxed text cannot fit the page width
   at the given `--font-size` is refused instead of clipped.
-- **No editing beyond rotation, watermark, stamp, page deletion, and
-  page reordering.** It does not redact, annotate, or fill forms.
+- **No editing beyond rotation, watermark, stamp, page deletion,
+  page reordering, and page insertion.** It does not redact, annotate, or fill forms.
   Reordering requires listing every page exactly once (no dropping or
   duplicating pages — use `split`/`delete-pages` for that). It does not
   preserve interactive form fields, JavaScript, or attachments when
-  merging/splitting/rotating/deleting/reordering pages
+  merging/splitting/rotating/deleting/reordering/inserting pages
   — page content is what survives.
 - **Compress only does what a pypdf rewrite does.** It drops objects nothing
   references and re-compresses streams; it does not downsample or re-encode
