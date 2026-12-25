@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """pdf-toolkit: a small offline CLI to merge, split, delete pages, reorder
-pages, insert pages from another PDF, rotate, watermark, stamp, compress,
+pages, insert pages from another PDF, rotate (uniformly or per page),
+watermark, stamp, compress,
 extract text from, encrypt, decrypt, list the outline of, and set metadata
 on PDFs.
 
@@ -11,6 +12,7 @@ Usage:
     pdf_toolkit.py reorder-pages input.pdf --order 3,1,2 -o reordered.pdf
     pdf_toolkit.py insert-pages base.pdf insert.pdf --at 2 --pages 1,3-5 -o out.pdf
     pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
+    pdf_toolkit.py rotate-pages input.pdf --angles 1:90,2:-90,3-5:180 -o rotated.pdf
     pdf_toolkit.py watermark input.pdf --text DRAFT -o marked.pdf
     pdf_toolkit.py stamp input.pdf --text APPROVED -o stamped.pdf
     pdf_toolkit.py compress input.pdf -o smaller.pdf
@@ -47,6 +49,7 @@ logging.getLogger("pypdf").setLevel(logging.ERROR)
 try:
     from pypdf import PdfReader, PdfWriter, Transformation
     from pypdf.errors import PdfReadError
+    from pypdf.generic import FloatObject, NameObject, NumberObject
 except ImportError:  # pragma: no cover
     sys.stderr.write(
         "error: pypdf is not installed. Install it with:\n"
@@ -54,7 +57,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.15.0"
+__version__ = "1.16.0"
 
 
 class ToolkitError(Exception):
@@ -537,7 +540,12 @@ def cmd_rotate(args: argparse.Namespace) -> int:
         # Merge refuses an empty PDF ("nothing to merge"); rotating one
         # used to silently write a 0-page PDF and exit 0 instead.
         raise ToolkitError("nothing to rotate: input is an empty PDF")
-    if args.pages:
+    # FIX: `if args.pages:` treated an explicit --pages "" as "no
+    # selection" and silently selected ALL pages (rotating/watermarking/
+    # stamping/extracting the whole document). An empty selection must
+    # reach parse_page_spec, which rejects it — same for the other
+    # optional---pages commands below; insert-pages already did this.
+    if args.pages is not None:
         # Validate --pages BEFORE the output check (see cmd_split).
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
@@ -552,6 +560,165 @@ def cmd_rotate(args: argparse.Namespace) -> int:
     write_pdf(writer, args.output)
     print(
         f"rotated {len(indices)} page(s) by {args.angle} degrees clockwise "
+        f"-> {args.output}"
+    )
+    return 0
+
+
+def parse_angles_spec(spec: str, page_count: int) -> dict[int, int]:
+    """Parse a rotate-pages --angles spec into {0-based page: angle}.
+
+    Items are comma-separated "<pages>:<angle>" pairs, where <pages>
+    is a single page ("1"), an inclusive forward range ("3-5"), or
+    "all", and <angle> is a multiple of 90 degrees clockwise —
+    negative and over-360 values are allowed and normalised into
+    0/90/180/270 (so -90 means 270, 450 means 90, 360 means no
+    turn). Unlike rotate's single uniform --angle, each page gets
+    its OWN angle: "1:90,2:-90,3-5:180" turns page 1 a quarter
+    clockwise, page 2 a quarter anticlockwise, and pages 3-5 half
+    a turn; pages not named keep their current rotation. If a page
+    is named more than once the LAST item wins (it does not
+    accumulate), so "all:90,2:180" turns everything 90 except
+    page 2, which turns 180. Bad syntax, a non-multiple-of-90
+    angle, and out-of-range pages are refused with exit code 2
+    (a usage error, like a bad reorder-pages --order).
+    """
+    def fail(message: str) -> ToolkitError:
+        return ToolkitError(message, exit_code=2)
+
+    if not spec or not spec.strip():
+        raise fail("empty --angles value")
+    angles: dict[int, int] = {}
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            raise fail(f"invalid --angles {spec!r}: empty element")
+        pages_text, sep, angle_text = part.partition(":")
+        pages_text = pages_text.strip()
+        angle_text = angle_text.strip()
+        if not sep or ":" in angle_text or not pages_text or not angle_text:
+            raise fail(
+                f"invalid --angles {spec!r}: expected e.g. "
+                "'1:90', '2:-90', '3-5:180', or 'all:90'"
+            )
+        if not re.fullmatch(r"[+-]?\d+", angle_text):
+            raise fail(
+                f"invalid angle {angle_text!r} in --angles {spec!r}: "
+                "expected a multiple of 90, e.g. '90', '-90', or '180'"
+            )
+        # Bound the conversion like _bounded_page_number: a
+        # 5000-digit angle must fail cleanly, not raise ValueError
+        # out of int() (Python's 4300-digit conversion limit).
+        significant = angle_text.lstrip("+-").lstrip("0") or "0"
+        if len(significant) > 18:
+            raise fail(
+                f"invalid angle in --angles {spec!r}: angle out of range"
+            )
+        angle = int(angle_text)
+        if angle % 90 != 0:
+            raise fail(
+                f"invalid angle {angle} in --angles {spec!r}: "
+                "must be a multiple of 90 degrees"
+            )
+        normalised = angle % 360
+        if pages_text.lower() == "all":
+            indices = list(range(page_count))
+        else:
+            m = re.fullmatch(r"(\d+)-(\d+)", pages_text)
+            if m:
+                start = _bounded_page_number(
+                    m.group(1), page_count, exit_code=2)
+                end = _bounded_page_number(
+                    m.group(2), page_count, exit_code=2)
+                if start < 1 or end < 1:
+                    raise fail(
+                        f"invalid page range {pages_text!r}: "
+                        "page numbers start at 1"
+                    )
+                if start > end:
+                    raise fail(
+                        f"invalid page range {pages_text!r}: "
+                        f"start ({start}) > end ({end})"
+                    )
+                # Bounds-check BEFORE materialising the range, like
+                # parse_page_spec: "1-50000000:90" must fail fast.
+                if end > page_count:
+                    raise fail(
+                        f"page {end} out of range: document has "
+                        f"{page_count} page(s)"
+                    )
+                indices = list(range(start - 1, end))
+            elif re.fullmatch(r"\d+", pages_text):
+                num = _bounded_page_number(
+                    pages_text, page_count, exit_code=2)
+                if num < 1:
+                    raise fail(
+                        f"invalid --angles {spec!r}: "
+                        "page numbers start at 1"
+                    )
+                if num > page_count:
+                    raise fail(
+                        f"page {num} out of range: document has "
+                        f"{page_count} page(s)"
+                    )
+                indices = [num - 1]
+            else:
+                raise fail(
+                    f"invalid --angles {spec!r}: expected e.g. "
+                    "'1:90', '2:-90', '3-5:180', or 'all:90'"
+                )
+        for idx in indices:
+            angles[idx] = normalised  # last item naming a page wins
+    return angles
+
+
+def cmd_rotate_pages(args: argparse.Namespace) -> int:
+    """Rotate each named page by its own angle (see parse_angles_spec).
+
+    The per-page counterpart of rotate's one uniform angle: pages
+    not named in --angles keep their current rotation, angles are
+    relative clockwise turns normalised to 0/90/180/270, and a page
+    named twice takes the last angle given. Document metadata is
+    carried over unchanged, like delete/reorder/insert-pages.
+    """
+    # Load the input and validate --angles BEFORE the output check,
+    # like cmd_reorder_pages: the real problem must not hide behind
+    # "output already exists", and no partial output is left.
+    reader = load_reader(args.input)
+    if len(reader.pages) == 0:
+        raise ToolkitError("nothing to rotate: input is an empty PDF")
+    angles = parse_angles_spec(args.angles, len(reader.pages))
+    check_output(args.output, args.force, [args.input])
+    writer = PdfWriter()
+    turned = 0
+    for i, page in enumerate(reader.pages):
+        try:
+            if i in angles:
+                angle = angles[i]
+                # Set /Rotate directly instead of page.rotate(angle):
+                # rotate() just adds, so turning a 90-degree page by
+                # -90 (normalised 270) left /Rotate 360 instead of 0.
+                # The relative turn is the same, but a named page
+                # always ends canonicalised into [0, 360).
+                new_rotation = (float(page.rotation) + angle) % 360
+                page[NameObject("/Rotate")] = (
+                    NumberObject(int(new_rotation))
+                    if new_rotation.is_integer()
+                    else FloatObject(new_rotation)
+                )
+                if angle:
+                    turned += 1
+            writer.add_page(page)
+        except Exception as exc:
+            raise ToolkitError(
+                f"cannot rotate page {i + 1} of {args.input}: {exc}"
+            ) from exc
+    meta = read_raw_metadata(reader)
+    if meta:
+        writer.add_metadata(meta)
+    write_pdf(writer, args.output)
+    print(
+        f"rotated {turned} page(s) by per-page angles ({args.angles}) "
         f"-> {args.output}"
     )
     return 0
@@ -579,7 +746,7 @@ def cmd_extract_text(args: argparse.Namespace) -> int:
         # a newline (or print a blank line), silently succeeding on
         # a document with nothing in it.
         raise ToolkitError("nothing to extract: input is an empty PDF")
-    if args.pages:
+    if args.pages is not None:  # --pages "" must error, not mean all (see cmd_rotate)
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
         indices = list(range(len(reader.pages)))
@@ -707,7 +874,7 @@ def cmd_extract_images(args: argparse.Namespace) -> int:
     reader = load_reader(args.input)
     if len(reader.pages) == 0:
         raise ToolkitError("nothing to extract images from: input is an empty PDF")
-    if args.pages:
+    if args.pages is not None:  # --pages "" must error, not mean all (see cmd_rotate)
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
         indices = list(range(len(reader.pages)))
@@ -915,7 +1082,7 @@ def cmd_stamp(args: argparse.Namespace) -> int:
     reader = load_reader(args.input)
     if len(reader.pages) == 0:
         raise ToolkitError("nothing to stamp: input is an empty PDF")
-    if args.pages:
+    if args.pages is not None:  # --pages "" must error, not mean all (see cmd_rotate)
         # Validate --pages BEFORE the output check (see cmd_split).
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
@@ -978,7 +1145,7 @@ def cmd_watermark(args: argparse.Namespace) -> int:
     reader = load_reader(args.input)
     if len(reader.pages) == 0:
         raise ToolkitError("nothing to watermark: input is an empty PDF")
-    if args.pages:
+    if args.pages is not None:  # --pages "" must error, not mean all (see cmd_rotate)
         # Validate --pages BEFORE the output check (see cmd_split).
         indices = parse_page_spec(args.pages, len(reader.pages))
     else:
@@ -1382,7 +1549,7 @@ def cmd_toc(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, delete pages, reorder pages, insert pages from another PDF, rotate, watermark, stamp, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
+        description="Merge, split, delete pages, reorder pages, insert pages from another PDF, rotate (uniformly or per page), watermark, stamp, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1489,6 +1656,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_rotate.add_argument("--force", action="store_true",
                           help="overwrite the output file if it exists")
     p_rotate.set_defaults(func=cmd_rotate)
+
+    p_rotate_pages = sub.add_parser(
+        "rotate-pages",
+        help="rotate each page by its own angle")
+    p_rotate_pages.add_argument("input", type=Path, help="input PDF file")
+    p_rotate_pages.add_argument(
+        "--angles", required=True,
+        help="per-page angles, 1-based: e.g. '1:90,2:-90,3-5:180' "
+             "(each angle a multiple of 90 degrees clockwise, "
+             "normalised; 'all:90' names every page; a page named "
+             "twice takes the last angle; unnamed pages are unchanged)")
+    p_rotate_pages.add_argument("-o", "--output", required=True, type=Path,
+                                help="output PDF file")
+    p_rotate_pages.add_argument("--force", action="store_true",
+                                help="overwrite the output file if it exists")
+    p_rotate_pages.set_defaults(func=cmd_rotate_pages)
 
     p_text = sub.add_parser("extract-text", help="extract text from a PDF")
     p_text.add_argument("input", type=Path, help="input PDF file")

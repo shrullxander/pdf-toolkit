@@ -1443,7 +1443,119 @@ def main() -> int:
         print("PASS fix: directory output target refused up front, no partial --per-page output (was: page 1 written, then failure)")
         passed += 1
 
-    print(f"\n{passed}/76 tests passed")
+        # 77. rotate-pages: each named page gets its OWN angle
+        # (distinct from rotate's one uniform angle); a range item
+        # turns every page in it; unnamed pages keep their rotation;
+        # text and metadata are preserved
+        per_page = d / "per-page-rotated.pdf"
+        proc = run("rotate-pages", str(b), "--angles", "1:90,2:-90",
+                   "-o", str(per_page))
+        rots = [PdfReader(str(per_page)).pages[i].rotation for i in range(3)]
+        assert rots == [90, 270, 0], f"rotations: {rots}"
+        assert "rotated 2 page(s) by per-page angles (1:90,2:-90)" in proc.stdout, proc.stdout
+        assert "Beta page one" in page_text(per_page, 0)
+        run("rotate-pages", str(b), "--angles", "2-3:180",
+            "-o", str(per_page), "--force")
+        rots = [PdfReader(str(per_page)).pages[i].rotation for i in range(3)]
+        assert rots == [0, 180, 180], f"rotations: {rots}"
+        run("rotate-pages", str(titled), "--angles", "1:90,2:180",
+            "-o", str(per_page), "--force")
+        assert PdfReader(str(per_page)).metadata.title == "Secret Doc"
+        rots = [PdfReader(str(per_page)).pages[i].rotation for i in range(2)]
+        assert rots == [90, 180], f"rotations: {rots}"
+        print("PASS rotate-pages --angles 1:90,2:-90: per-page angles, unnamed page unchanged, range item + metadata preserved")
+        passed += 1
+
+        # 78. rotate-pages normalisation + last-wins + relative turns:
+        # 450 -> 90, 360 -> no turn, a page named twice takes the
+        # LAST angle (all:90 then 2:450/3:360), and turning an
+        # already-rotated page back lands on canonical 0, not 360
+        run("rotate-pages", str(b), "--angles", "all:90,2:450,3:360",
+            "-o", str(per_page), "--force")
+        rots = [PdfReader(str(per_page)).pages[i].rotation for i in range(3)]
+        assert rots == [90, 90, 0], f"rotations: {rots}"
+        turned_back = d / "turned-back.pdf"
+        run("rotate-pages", str(per_page), "--angles", "1:-90",
+            "-o", str(turned_back))
+        rots = [PdfReader(str(turned_back)).pages[i].rotation for i in range(3)]
+        assert rots == [0, 90, 0], f"rotations: {rots}"
+        print("PASS rotate-pages all:90,2:450,3:360 normalised + last-wins; relative -90 back to canonical 0")
+        passed += 1
+
+        # 79. rotate-pages guards: bad --angles exits 2 and writes
+        # nothing (validation before the output check, so an existing
+        # output is untouched); empty PDF, overwrite, and
+        # output == input refused
+        bad_angles = d / "bad-angles.pdf"
+        for spec, needle in (
+                ("1:45", "multiple of 90"),
+                ("9:90", "out of range"),
+                ("3-1:90", "start (3) > end (1)"),
+                ("1-50000000:90", "out of range"),
+                ("0:90", "start at 1"),
+                ("1", "invalid --angles"),
+                ("1:", "invalid --angles"),
+                (":90", "invalid --angles"),
+                ("1:90,", "empty element"),
+                ("", "empty --angles"),
+                ("1:abc", "invalid angle"),
+                ("1:" + "9" * 5000, "angle out of range")):
+            proc = run("rotate-pages", str(b), "--angles", spec,
+                       "-o", str(bad_angles), expect_fail=True)
+            assert proc.returncode == 2, (spec, proc.returncode, proc.stderr)
+            assert needle in proc.stderr, (spec, proc.stderr[:200])
+            assert "Traceback" not in proc.stderr
+            assert not bad_angles.exists()
+        sentinel_bytes = per_page.read_bytes()
+        proc = run("rotate-pages", str(b), "--angles", "1:45",
+                   "-o", str(per_page), expect_fail=True)
+        assert proc.returncode == 2 and "multiple of 90" in proc.stderr
+        assert per_page.read_bytes() == sentinel_bytes  # untouched
+        proc = run("rotate-pages", str(empty), "--angles", "1:90",
+                   "-o", str(bad_angles), expect_fail=True)
+        assert "nothing to rotate" in proc.stderr, proc.stderr
+        assert not bad_angles.exists()
+        proc = run("rotate-pages", str(b), "--angles", "1:90",
+                   "-o", str(per_page), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        proc = run("rotate-pages", str(b), "--angles", "1:90",
+                   "-o", str(b), "--force", expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        assert page_count(b) == 3
+        print("PASS rotate-pages guards: bad --angles exit 2 no output, empty/overwrite/output==input refused")
+        passed += 1
+
+        # 80. REGRESSION: an explicit --pages "" used to be treated as
+        # "no selection" by the optional---pages commands (truthiness
+        # check), silently selecting ALL pages — rotate turned the
+        # whole document, extract-text printed everything. It must
+        # reach parse_page_spec and be rejected like any empty spec.
+        for cmd_args, out_name in (
+                (("rotate", str(b), "--pages", ""), "empty-pages-r.pdf"),
+                (("watermark", str(b), "--text", "X", "--pages", ""),
+                 "empty-pages-w.pdf"),
+                (("stamp", str(b), "--text", "X", "--pages", ""),
+                 "empty-pages-s.pdf")):
+            proc = run(*cmd_args, "-o", str(d / out_name), expect_fail=True)
+            assert "empty --pages" in proc.stderr, proc.stderr
+            assert "Traceback" not in proc.stderr
+            assert not (d / out_name).exists()
+        proc = run("extract-text", str(b), "--pages", "", expect_fail=True)
+        assert "empty --pages" in proc.stderr, proc.stderr
+        assert proc.stdout == "", proc.stdout
+        proc = run("extract-images", str(img2_pdf), "--pages", "",
+                   "--out-dir", str(d / "imgs-empty-pages"),
+                   expect_fail=True)
+        assert "empty --pages" in proc.stderr, proc.stderr
+        assert not (d / "imgs-empty-pages").exists()
+        proc = run("rotate", str(b), "--pages", " ",
+                   "-o", str(d / "empty-pages-r.pdf"), expect_fail=True)
+        assert "empty --pages" in proc.stderr, proc.stderr
+        assert not (d / "empty-pages-r.pdf").exists()
+        print("PASS fix: --pages '' rejected by rotate/watermark/stamp/extract-text/extract-images (was: silently all pages)")
+        passed += 1
+
+    print(f"\n{passed}/80 tests passed")
     return 0
 
 

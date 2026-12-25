@@ -2,7 +2,8 @@
 
 A small offline command-line tool to merge PDFs, split out a page range,
 delete selected pages, reorder pages,
-insert pages from another PDF, rotate pages, overlay a watermark, stamp boxed text (e.g. APPROVED),
+insert pages from another PDF, rotate pages (uniformly or each by its own
+angle), overlay a watermark, stamp boxed text (e.g. APPROVED),
 shrink a PDF, extract text and images,
 list the outline (bookmarks),
 and encrypt or decrypt a PDF with a password. One file, two
@@ -82,6 +83,14 @@ python pdf_toolkit.py compress input.pdf --remove-images -o smaller.pdf
 
 # Rotate only pages 1 and 3 by 180 degrees (comma list, same syntax)
 python pdf_toolkit.py rotate input.pdf --angle 180 --pages 1,3 -o rotated.pdf
+
+# Rotate each page by its OWN angle: page 1 by 90 clockwise, page 2 by
+# 90 anticlockwise (-90), pages 3-5 by 180; unnamed pages are unchanged
+# and metadata is preserved
+python pdf_toolkit.py rotate-pages input.pdf --angles 1:90,2:-90,3-5:180 -o rotated.pdf
+
+# Turn everything 90 except page 2, which turns 180 (last item wins)
+python pdf_toolkit.py rotate-pages input.pdf --angles all:90,2:180 -o rotated.pdf
 
 # Extract text from pages 1, 3-5 and 8, in that order
 python pdf_toolkit.py extract-text input.pdf --pages 1,3-5,8 --out text.txt
@@ -163,6 +172,19 @@ integer) or a bad `--pages` is rejected with exit code 2 and no output file
 is written. The base document's metadata is preserved; an empty insert file
 is refused, while an empty base accepts `--at 1` (its only position).
 
+`rotate-pages --angles` takes comma-separated `<pages>:<angle>` items,
+where `<pages>` is a single page (`1`), an inclusive forward range
+(`3-5`), or `all`, and `<angle>` is a multiple of 90 degrees clockwise.
+Negative and over-360 angles are normalised (`-90` means 270, `450`
+means 90, `360` means no turn), turns are relative to each page's
+current rotation, pages not named keep their rotation, and a page named
+more than once takes the last angle given (angles do not accumulate) —
+so `all:90,2:180` turns everything 90 except page 2. This is the
+per-page counterpart of `rotate`'s single uniform `--angle`. A bad item,
+a non-multiple-of-90 angle, or an out-of-range page is rejected with
+exit code 2 and no output file is written. Document metadata is
+preserved.
+
 By default the tool refuses to overwrite an existing output file; pass
 `--force` to overwrite. The same guard applies to every `--per-page` file:
 if any target file already exists the command fails before writing anything.
@@ -197,7 +219,7 @@ the `encrypt` command (user/owner passwords, wrong password rejected,
 metadata preserved, empty password / empty PDF / encrypted input refused),
 the `decrypt` command (round-trip through `encrypt`, wrong password and
 not-encrypted inputs refused, metadata preserved, empty-PDF refusal,
-overwrite guard), the `delete-pages` command (remaining pages in order, metadata preserved, delete-all / out-of-range / empty / overwrite guards), the `reorder-pages` command (explicit order, mixed/descending ranges, `reverse`, metadata preserved, missing/duplicate/out-of-range `--order` rejected with exit 2, empty / overwrite / output==input / hardlink guards), the `insert-pages` command (insert before a 1-based position, `--at 1` prepends, `--at count+1` appends, `--pages` selection or all pages, base metadata preserved, bad `--at`/`--pages` rejected with exit 2 and no output, empty insert / overwrite / output==base-or-insert guards), a directory as an output target refused up front with no partial `--per-page` output, the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
+overwrite guard), the `delete-pages` command (remaining pages in order, metadata preserved, delete-all / out-of-range / empty / overwrite guards), the `reorder-pages` command (explicit order, mixed/descending ranges, `reverse`, metadata preserved, missing/duplicate/out-of-range `--order` rejected with exit 2, empty / overwrite / output==input / hardlink guards), the `insert-pages` command (insert before a 1-based position, `--at 1` prepends, `--at count+1` appends, `--pages` selection or all pages, base metadata preserved, bad `--at`/`--pages` rejected with exit 2 and no output, empty insert / overwrite / output==base-or-insert guards), the `rotate-pages` command (per-page angles incl. ranges and `all`, negative/over-360 normalisation, last-item-wins, relative turns landing on canonical 0–270, metadata preserved, bad `--angles` rejected with exit 2 and no output, empty / overwrite / output==input guards), an explicit `--pages ''` rejected instead of silently selecting all pages, a directory as an output target refused up front with no partial `--per-page` output, the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
 image, valid PNG data with the right dimensions, an image drawn twice on
 a page extracted once, `--pages` selection, no-images case exits 0
 without creating the output directory, overwrite guard, empty and
