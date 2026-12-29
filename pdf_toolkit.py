@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """pdf-toolkit: a small offline CLI to merge, split, delete pages, reorder
-pages, insert pages from another PDF, rotate (uniformly or per page),
+pages, reverse page order, insert pages from another PDF, rotate
+(uniformly or per page),
 watermark, stamp, compress,
 extract text from, encrypt, decrypt, list the outline of, and set metadata
 on PDFs.
@@ -10,6 +11,7 @@ Usage:
     pdf_toolkit.py split input.pdf --pages 2-4 -o part.pdf
     pdf_toolkit.py delete-pages input.pdf --pages 2,4-5 -o trimmed.pdf
     pdf_toolkit.py reorder-pages input.pdf --order 3,1,2 -o reordered.pdf
+    pdf_toolkit.py reverse-pages input.pdf [--pages 2-4] -o reversed.pdf
     pdf_toolkit.py insert-pages base.pdf insert.pdf --at 2 --pages 1,3-5 -o out.pdf
     pdf_toolkit.py rotate input.pdf --angle 90 -o rotated.pdf
     pdf_toolkit.py rotate-pages input.pdf --angles 1:90,2:-90,3-5:180 -o rotated.pdf
@@ -39,7 +41,9 @@ import logging
 import math
 import os
 import re
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 # Keep stderr clean: pypdf logs noisy warnings (e.g. "invalid pdf header")
@@ -57,7 +61,7 @@ except ImportError:  # pragma: no cover
     )
     raise SystemExit(2)
 
-__version__ = "1.16.0"
+__version__ = "1.17.0"
 
 
 class ToolkitError(Exception):
@@ -237,11 +241,49 @@ def check_output(path: Path, force: bool, inputs: list[Path] | None = None) -> N
 
 
 def write_pdf(writer: PdfWriter, output: Path) -> None:
+    """Write the PDF atomically: temp file in the output directory,
+    then os.replace() onto the target.
+
+    FIX: this used to open the output directly with "wb", which
+    truncates it before a single byte is written — so a failure
+    mid-write (disk full, a writer error on a malformed page) left
+    a partial/corrupt file behind and, under --force, destroyed the
+    previous output even though the command failed. Writing to a
+    sibling temp file first means a failed write leaves the old
+    output (or no output) untouched and no partial file behind.
+    A symlinked output keeps its old meaning (the link target is
+    replaced, the link itself stays), and the replaced file keeps
+    the previous file's permission bits; a brand-new output gets
+    the usual 0o666 & ~umask, like open("wb") gave it.
+    """
+    target = output.resolve() if output.is_symlink() else output
+    parent = target.parent if str(target.parent) else Path(".")
+    tmp_name: str | None = None
     try:
-        with output.open("wb") as fh:
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(parent), prefix=f".{target.name}.", suffix=".tmp"
+        )
+        with os.fdopen(fd, "wb") as fh:
             writer.write(fh)
-    except OSError as exc:
+        if target.exists():
+            mode = stat.S_IMODE(target.stat().st_mode)
+        else:
+            current_umask = os.umask(0)
+            os.umask(current_umask)
+            mode = 0o666 & ~current_umask
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, target)
+        tmp_name = None
+    except ToolkitError:
+        raise
+    except Exception as exc:
         raise ToolkitError(f"cannot write {output}: {exc}") from exc
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
@@ -432,6 +474,65 @@ def cmd_reorder_pages(args: argparse.Namespace) -> int:
         f"reordered {len(indices)} page(s) ({args.order}) "
         f"from {args.input} -> {args.output}"
     )
+    return 0
+
+
+def cmd_reverse_pages(args: argparse.Namespace) -> int:
+    """Reverse a PDF's page order, whole document or a subset.
+
+    Without --pages the whole document is flipped back to front
+    (the shortcut for reorder-pages --order reverse). With
+    --pages, only the selected page SLOTS change: the pages
+    occupying those positions are reversed among themselves and
+    every unselected page stays exactly where it was — so
+    --pages 2-4 on a 5-page document gives 1,4,3,2,5 and
+    --pages 1,3,5 gives 5,2,3,4,1. The slots are the selected
+    positions in ascending order, so the order pages are listed
+    in the spec does not matter (--pages 5,1 reverses slots 1
+    and 5, like --pages 1,5); duplicates count once, as in every
+    --pages spec. Reversing a single selected page is a no-op
+    copy. Document metadata is carried over unchanged, like
+    delete/reorder-pages. An empty PDF is refused, and a bad
+    --pages (including an explicit --pages "") is rejected
+    before the output check, so no partial output is left.
+    """
+    # Load the input and validate --pages BEFORE the output check,
+    # like cmd_reorder_pages: the real problem must not hide behind
+    # "output already exists".
+    reader = load_reader(args.input)
+    page_count = len(reader.pages)
+    if page_count == 0:
+        raise ToolkitError("nothing to reverse: input is an empty PDF")
+    if args.pages is not None:  # --pages "" must error, not mean all (see cmd_rotate)
+        slots = sorted(parse_page_spec(args.pages, page_count))
+    else:
+        slots = list(range(page_count))
+    check_output(args.output, args.force, [args.input])
+    order = list(range(page_count))
+    for slot, source in zip(slots, reversed(slots)):
+        order[slot] = source
+    writer = PdfWriter()
+    try:
+        for idx in order:
+            writer.add_page(reader.pages[idx])
+        meta = read_raw_metadata(reader)
+        if meta:
+            writer.add_metadata(meta)
+    except Exception as exc:
+        raise ToolkitError(
+            f"cannot reverse pages of {args.input}: {exc}"
+        ) from exc
+    write_pdf(writer, args.output)
+    if args.pages is not None:
+        print(
+            f"reversed {len(slots)} selected page(s) ({args.pages}) "
+            f"in {args.input} -> {args.output}"
+        )
+    else:
+        print(
+            f"reversed {page_count} page(s) from {args.input} "
+            f"-> {args.output}"
+        )
     return 0
 
 
@@ -1549,7 +1650,7 @@ def cmd_toc(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pdf_toolkit",
-        description="Merge, split, delete pages, reorder pages, insert pages from another PDF, rotate (uniformly or per page), watermark, stamp, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
+        description="Merge, split, delete pages, reorder pages, reverse page order, insert pages from another PDF, rotate (uniformly or per page), watermark, stamp, compress, extract text and images from, encrypt, decrypt, inspect, list the outline of, and set metadata on PDF files (offline).",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1621,6 +1722,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_reorder.add_argument("--force", action="store_true",
                            help="overwrite the output file if it exists")
     p_reorder.set_defaults(func=cmd_reorder_pages)
+
+    p_reverse = sub.add_parser(
+        "reverse-pages",
+        help="reverse page order (whole document, or only the "
+             "--pages slots, in place)")
+    p_reverse.add_argument("input", type=Path, help="input PDF file")
+    p_reverse.add_argument(
+        "--pages",
+        help="reverse only these page slots among themselves, "
+             "1-based: e.g. '2-4' or '1,3,5' (unselected pages "
+             "stay in place; default: reverse the whole document)")
+    p_reverse.add_argument("-o", "--output", required=True, type=Path,
+                           help="output PDF file")
+    p_reverse.add_argument("--force", action="store_true",
+                           help="overwrite the output file if it exists")
+    p_reverse.set_defaults(func=cmd_reverse_pages)
 
     p_insert = sub.add_parser(
         "insert-pages",

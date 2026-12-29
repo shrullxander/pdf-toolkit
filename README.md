@@ -1,7 +1,7 @@
 # pdf-toolkit
 
 A small offline command-line tool to merge PDFs, split out a page range,
-delete selected pages, reorder pages,
+delete selected pages, reorder pages, reverse page order,
 insert pages from another PDF, rotate pages (uniformly or each by its own
 angle), overlay a watermark, stamp boxed text (e.g. APPROVED),
 shrink a PDF, extract text and images,
@@ -45,6 +45,15 @@ python pdf_toolkit.py delete-pages input.pdf --pages 2,4-5 -o trimmed.pdf
 python pdf_toolkit.py reorder-pages input.pdf --order 3,1,2 -o reordered.pdf
 python pdf_toolkit.py reorder-pages input.pdf --order 3,1-2 -o reordered.pdf
 python pdf_toolkit.py reorder-pages input.pdf --order reverse -o reordered.pdf
+
+# Reverse the whole document back to front (metadata is preserved)
+python pdf_toolkit.py reverse-pages input.pdf -o reversed.pdf
+
+# Reverse only pages 2-4 among themselves, in place: a 5-page document
+# becomes 1,4,3,2,5 — unselected pages stay exactly where they were.
+# Non-contiguous slots work too: --pages 1,3,5 gives 5,2,3,4,1.
+python pdf_toolkit.py reverse-pages input.pdf --pages 2-4 -o reversed.pdf
+python pdf_toolkit.py reverse-pages input.pdf --pages 1,3,5 -o reversed.pdf
 
 # Insert pages 1 and 3-5 of insert.pdf into base.pdf before its page 2
 # (base metadata is preserved). --at is 1-based: --at 1 prepends and
@@ -161,6 +170,17 @@ the document: every page exactly once. A missing page, a duplicate, an
 out-of-range page, or bad syntax is rejected with exit code 2 and no
 output file is written — pages are never silently dropped or duplicated.
 
+`reverse-pages input.pdf [--pages 2-4] -o reversed.pdf` flips the page
+order. Without `--pages` the whole document is reversed. With `--pages`,
+only the selected page slots change: the pages occupying those positions
+are reversed among themselves and every unselected page stays in place
+(`--pages 2-4` on 5 pages gives 1,4,3,2,5; `--pages 1,3,5` gives
+5,2,3,4,1). The slots are taken in ascending position order, so the order
+pages are listed in the spec does not matter and duplicates count once,
+as in every `--pages` spec; reversing a single selected page is a no-op
+copy. Document metadata is preserved, an empty PDF is refused, and a bad
+`--pages` is rejected with no output file written.
+
 `insert-pages base.pdf insert.pdf --at N [--pages 1,3-5] -o out.pdf` inserts
 pages from a second PDF into the base document. `--at N` is the 1-based
 position the inserted pages occupy: they land immediately before the base's
@@ -193,7 +213,11 @@ be combined, and `--out-dir` requires `--per-page`.
 
 Errors (missing file, invalid PDF, out-of-range pages, encrypted PDF) are
 reported as a single clean `error: ...` line on stderr with a non-zero exit
-code — no traceback.
+code — no traceback. PDF outputs are written atomically (a temp file in
+the output directory, then renamed over the target), so a failure mid-write
+leaves the previous output — or no output — untouched instead of a partial
+file; the output directory must therefore be writable, and an overwritten
+file keeps its previous permission bits.
 
 ## Tests
 
@@ -219,7 +243,7 @@ the `encrypt` command (user/owner passwords, wrong password rejected,
 metadata preserved, empty password / empty PDF / encrypted input refused),
 the `decrypt` command (round-trip through `encrypt`, wrong password and
 not-encrypted inputs refused, metadata preserved, empty-PDF refusal,
-overwrite guard), the `delete-pages` command (remaining pages in order, metadata preserved, delete-all / out-of-range / empty / overwrite guards), the `reorder-pages` command (explicit order, mixed/descending ranges, `reverse`, metadata preserved, missing/duplicate/out-of-range `--order` rejected with exit 2, empty / overwrite / output==input / hardlink guards), the `insert-pages` command (insert before a 1-based position, `--at 1` prepends, `--at count+1` appends, `--pages` selection or all pages, base metadata preserved, bad `--at`/`--pages` rejected with exit 2 and no output, empty insert / overwrite / output==base-or-insert guards), the `rotate-pages` command (per-page angles incl. ranges and `all`, negative/over-360 normalisation, last-item-wins, relative turns landing on canonical 0–270, metadata preserved, bad `--angles` rejected with exit 2 and no output, empty / overwrite / output==input guards), an explicit `--pages ''` rejected instead of silently selecting all pages, a directory as an output target refused up front with no partial `--per-page` output, the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
+overwrite guard), the `delete-pages` command (remaining pages in order, metadata preserved, delete-all / out-of-range / empty / overwrite guards), the `reorder-pages` command (explicit order, mixed/descending ranges, `reverse`, metadata preserved, missing/duplicate/out-of-range `--order` rejected with exit 2, empty / overwrite / output==input / hardlink guards), the `insert-pages` command (insert before a 1-based position, `--at 1` prepends, `--at count+1` appends, `--pages` selection or all pages, base metadata preserved, bad `--at`/`--pages` rejected with exit 2 and no output, empty insert / overwrite / output==base-or-insert guards), the `rotate-pages` command (per-page angles incl. ranges and `all`, negative/over-360 normalisation, last-item-wins, relative turns landing on canonical 0–270, metadata preserved, bad `--angles` rejected with exit 2 and no output, empty / overwrite / output==input guards), the `reverse-pages` command (whole-document reverse, `--pages` slots reversed in place incl. non-contiguous selections, metadata preserved, empty / bad-`--pages` / overwrite / output==input / hardlink / directory guards), atomic PDF writes (a failed write leaves the old or no output, no temp file behind; permission bits and symlinked outputs preserved), an explicit `--pages ''` rejected instead of silently selecting all pages, a directory as an output target refused up front with no partial `--per-page` output, the `toc` command (nested outline, --json, no-outline note), the `extract-images` command (one file per embedded
 image, valid PNG data with the right dimensions, an image drawn twice on
 a page extracted once, `--pages` selection, no-images case exits 0
 without creating the output directory, overwrite guard, empty and
@@ -266,11 +290,13 @@ corrupt-input / empty-PDF / missing-input-with-existing-output error handling
   page content does. A stamp whose boxed text cannot fit the page width
   at the given `--font-size` is refused instead of clipped.
 - **No editing beyond rotation, watermark, stamp, page deletion,
-  page reordering, and page insertion.** It does not redact, annotate, or fill forms.
+  page reordering, page reversal, and page insertion.** It does not redact, annotate, or fill forms.
   Reordering requires listing every page exactly once (no dropping or
-  duplicating pages — use `split`/`delete-pages` for that). It does not
+  duplicating pages — use `split`/`delete-pages` for that); reversing
+  with `--pages` only permutes the selected slots, it never extracts
+  them into a shorter document (use `split` for that). It does not
   preserve interactive form fields, JavaScript, or attachments when
-  merging/splitting/rotating/deleting/reordering/inserting pages
+  merging/splitting/rotating/deleting/reordering/reversing/inserting pages
   — page content is what survives.
 - **Compress only does what a pypdf rewrite does.** It drops objects nothing
   references and re-compresses streams; it does not downsample or re-encode

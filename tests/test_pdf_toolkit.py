@@ -1555,7 +1555,157 @@ def main() -> int:
         print("PASS fix: --pages '' rejected by rotate/watermark/stamp/extract-text/extract-images (was: silently all pages)")
         passed += 1
 
-    print(f"\n{passed}/80 tests passed")
+        # 81. reverse-pages: whole document back to front; with
+        # --pages only the selected slots reverse among themselves
+        # (unselected pages stay in place), spec order/duplicates
+        # do not matter, a single selected page is a no-op copy,
+        # and metadata is preserved
+        reversed_pdf = d / "reversed.pdf"
+        proc = run("reverse-pages", str(del_src), "-o", str(reversed_pdf))
+        assert page_count(reversed_pdf) == 5, page_count(reversed_pdf)
+        for idx, text in enumerate(
+                ("Beta page three", "Beta page two", "Beta page one",
+                 "Alpha page two", "Alpha page one")):
+            assert text in page_text(reversed_pdf, idx), (
+                idx, page_text(reversed_pdf, idx))
+        meta = PdfReader(str(reversed_pdf)).metadata
+        assert meta.title == "Keep Me" and meta.author == "Simple", meta
+        assert "reversed 5 page(s)" in proc.stdout, proc.stdout
+        # --pages 2-4: slots 2,3,4 reverse -> 1,4,3,2,5
+        proc = run("reverse-pages", str(del_src), "--pages", "2-4",
+                   "-o", str(reversed_pdf), "--force")
+        for idx, text in enumerate(
+                ("Alpha page one", "Beta page two", "Beta page one",
+                 "Alpha page two", "Beta page three")):
+            assert text in page_text(reversed_pdf, idx), (
+                idx, page_text(reversed_pdf, idx))
+        assert "reversed 3 selected page(s) (2-4)" in proc.stdout, proc.stdout
+        # --pages 1,3,5: non-contiguous slots -> 5,2,3,4,1
+        run("reverse-pages", str(del_src), "--pages", "1,3,5",
+            "-o", str(reversed_pdf), "--force")
+        for idx, text in enumerate(
+                ("Beta page three", "Alpha page two", "Beta page one",
+                 "Beta page two", "Alpha page one")):
+            assert text in page_text(reversed_pdf, idx), (
+                idx, page_text(reversed_pdf, idx))
+        # spec order and duplicates do not matter: 5,1,5 == 1,5
+        run("reverse-pages", str(del_src), "--pages", "5,1,5",
+            "-o", str(reversed_pdf), "--force")
+        assert "Beta page three" in page_text(reversed_pdf, 0)
+        assert "Alpha page two" in page_text(reversed_pdf, 1)
+        assert "Alpha page one" in page_text(reversed_pdf, 4)
+        # a single selected page reverses to itself
+        run("reverse-pages", str(del_src), "--pages", "3",
+            "-o", str(reversed_pdf), "--force")
+        assert "Alpha page one" in page_text(reversed_pdf, 0)
+        assert "Beta page one" in page_text(reversed_pdf, 2)
+        assert "Beta page three" in page_text(reversed_pdf, 4)
+        print("PASS reverse-pages: full reverse, --pages slots reversed in place (contiguous/non-contiguous), metadata preserved")
+        passed += 1
+
+        # 82. reverse-pages guards: empty PDF and bad --pages
+        # (including an explicit --pages "") refused with no
+        # output, validation before the output check so an
+        # existing output stays untouched; missing input,
+        # overwrite, output == input, hard-linked and directory
+        # outputs refused like the other page commands
+        bad_reverse = d / "bad-reverse.pdf"
+        for spec, needle in (
+                ("", "empty --pages"),
+                ("9", "out of range"),
+                ("3-1", "start (3) > end (1)"),
+                ("0", "start at 1"),
+                ("abc", "invalid page spec")):
+            proc = run("reverse-pages", str(b), "--pages", spec,
+                       "-o", str(bad_reverse), expect_fail=True)
+            assert proc.returncode == 1, (spec, proc.returncode, proc.stderr)
+            assert needle in proc.stderr, (spec, proc.stderr)
+            assert "Traceback" not in proc.stderr
+            assert not bad_reverse.exists()
+        sentinel_bytes = reversed_pdf.read_bytes()
+        proc = run("reverse-pages", str(b), "--pages", "9",
+                   "-o", str(reversed_pdf), expect_fail=True)
+        assert "out of range" in proc.stderr, proc.stderr
+        assert reversed_pdf.read_bytes() == sentinel_bytes  # untouched
+        proc = run("reverse-pages", str(empty),
+                   "-o", str(bad_reverse), expect_fail=True)
+        assert "nothing to reverse" in proc.stderr, proc.stderr
+        assert not bad_reverse.exists()
+        proc = run("reverse-pages", str(d / "nope.pdf"),
+                   "-o", str(reversed_pdf), expect_fail=True)
+        assert "file not found" in proc.stderr, proc.stderr
+        proc = run("reverse-pages", str(b),
+                   "-o", str(reversed_pdf), expect_fail=True)
+        assert "already exists" in proc.stderr, proc.stderr
+        proc = run("reverse-pages", str(b), "-o", str(b),
+                   "--force", expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        assert page_count(b) == 3
+        proc = run("reverse-pages", str(hard_src),
+                   "-o", str(hard_out), "--force", expect_fail=True)
+        assert "same file as input" in proc.stderr, proc.stderr
+        assert "Hard two" in page_text(hard_src, 1)
+        proc = run("reverse-pages", str(b), "-o", str(dir_guard),
+                   "--force", expect_fail=True)
+        assert "output is a directory" in proc.stderr, proc.stderr
+        print("PASS reverse-pages guards: empty/bad --pages (exit 1, no output), missing/overwrite/output==input/hardlink/directory refused")
+        passed += 1
+
+        # 83. REGRESSION: write_pdf used to open the output with
+        # "wb", truncating it before writing — a failure mid-write
+        # (disk full, writer error) left a partial file behind and
+        # destroyed the previous output under --force. It now
+        # writes a sibling temp file and os.replace()s it, so a
+        # failed write leaves the old output (or no output)
+        # untouched, with no temp file left behind; a successful
+        # write keeps the old file's permission bits and follows
+        # a symlinked output to its target.
+        sys.path.insert(0, str(ROOT))
+        import pdf_toolkit
+
+        class BoomWriter:
+            def write(self, fh):
+                fh.write(b"%PDF-partial-garbage")
+                raise OSError("No space left on device (simulated)")
+
+        atomic_out = d / "atomic-out.pdf"
+        atomic_out.write_bytes(b"SENTINEL-ORIGINAL")
+        try:
+            pdf_toolkit.write_pdf(BoomWriter(), atomic_out)
+            raise AssertionError("write_pdf should have raised")
+        except pdf_toolkit.ToolkitError as exc:
+            assert "cannot write" in str(exc), exc
+        assert atomic_out.read_bytes() == b"SENTINEL-ORIGINAL"
+        atomic_new = d / "atomic-new.pdf"
+        try:
+            pdf_toolkit.write_pdf(BoomWriter(), atomic_new)
+            raise AssertionError("write_pdf should have raised")
+        except pdf_toolkit.ToolkitError:
+            pass
+        assert not atomic_new.exists()
+        assert not list(d.glob(".*.tmp")), list(d.glob(".*.tmp"))
+        # successful write: valid PDF, previous mode preserved
+        atomic_out.chmod(0o640)
+        ok_writer = PdfWriter()
+        ok_writer.add_blank_page(200, 200)
+        pdf_toolkit.write_pdf(ok_writer, atomic_out)
+        assert page_count(atomic_out) == 1
+        assert atomic_out.stat().st_mode & 0o777 == 0o640, (
+            oct(atomic_out.stat().st_mode))
+        # symlinked output: the link stays, its target is replaced
+        link_target = d / "link-target.pdf"
+        link_target.write_bytes(b"OLD")
+        link_out = d / "link-out.pdf"
+        os.symlink(link_target, link_out)
+        ok_writer = PdfWriter()
+        ok_writer.add_blank_page(200, 200)
+        pdf_toolkit.write_pdf(ok_writer, link_out)
+        assert link_out.is_symlink()
+        assert page_count(link_target) == 1
+        print("PASS fix: write_pdf is atomic (failed write leaves old/no output, no temp left; mode + symlink preserved)")
+        passed += 1
+
+    print(f"\n{passed}/83 tests passed")
     return 0
 
 
